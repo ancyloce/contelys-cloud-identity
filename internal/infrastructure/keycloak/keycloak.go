@@ -1,7 +1,9 @@
 // Package keycloak is the only code that talks to Keycloak (design section 02). It signs browsers in as
 // the realm's confidential client with PKCE (S256), with the endpoints configured statically and no
 // discovery (ADR 0064): the authorization endpoint and the issuer on the authentication hostname, the
-// token and keys endpoints on Keycloak's internal address. It keeps none of Keycloak's tokens.
+// token and keys endpoints on Keycloak's internal address. It keeps none of Keycloak's tokens. It
+// verifies Keycloak's back-channel logout tokens, and its Admin client sends Identity's commands
+// through the Admin API, each of which can be repeated (Identity ADR 0003).
 package keycloak
 
 import (
@@ -14,9 +16,11 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/coreos/go-oidc/v3/oidc"
 	"github.com/go-jose/go-jose/v4"
+	"github.com/go-jose/go-jose/v4/jwt"
 	"golang.org/x/oauth2"
 
 	"github.com/ancyloce/contelys-cloud-identity/internal/application/signin"
@@ -44,7 +48,10 @@ type Keycloak struct {
 	oauth      oauth2.Config
 	secretFile string
 	verifier   *oidc.IDTokenVerifier
+	keys       *keySet
+	issuer     string
 	client     *http.Client
+	now        func() time.Time
 }
 
 var _ signin.Keycloak = (*Keycloak)(nil)
@@ -70,7 +77,10 @@ func New(settings Settings) *Keycloak {
 		},
 		secretFile: settings.ClientSecretFile,
 		verifier:   oidc.NewVerifier(issuer, keys, &oidc.Config{ClientID: settings.ClientID, SupportedSigningAlgs: []string{algorithm}}),
+		keys:       keys,
+		issuer:     issuer,
 		client:     settings.Client,
+		now:        time.Now,
 	}
 }
 
@@ -139,6 +149,48 @@ func (k *Keycloak) Exchange(ctx context.Context, code string, attempt sessions.A
 	}, nil
 }
 
+// backChannelLogout is the event that a logout token of OpenID Connect Back-Channel Logout 1.0
+// carries.
+const backChannelLogout = "http://schemas.openid.net/event/backchannel-logout"
+
+// clockSkew is the difference between Identity's clock and Keycloak's that a logout token's times may
+// show.
+const clockSkew = 30 * time.Second
+
+// VerifyLogout verifies a logout token of Keycloak's back-channel logout, as section 2.6 of OpenID
+// Connect Back-Channel Logout 1.0 asks: its signature against the realm's keys with RS256 alone, its
+// issuer, its audience, the client identity, its times, its event, and no nonce. It returns the
+// login-session identifier of the token's sid, which the client identity requires. It returns
+// signin.ErrInvalidLogoutToken when the token does not hold, and any other error when the realm's
+// keys cannot be reached.
+func (k *Keycloak) VerifyLogout(ctx context.Context, token string) (string, error) {
+	var unreachable error
+	payload, err := k.keys.VerifySignature(withKeyFailure(ctx, &unreachable), token)
+	if unreachable != nil {
+		return "", fmt.Errorf("the realm's keys: %w", unreachable)
+	}
+	if err != nil {
+		return "", fmt.Errorf("%w: %v", signin.ErrInvalidLogoutToken, err)
+	}
+	var claims struct {
+		jwt.Claims
+		LoginSession string                     `json:"sid"`
+		Events       map[string]json.RawMessage `json:"events"`
+		Nonce        *string                    `json:"nonce"`
+	}
+	if err := json.Unmarshal(payload, &claims); err != nil {
+		return "", fmt.Errorf("%w: its claims: %v", signin.ErrInvalidLogoutToken, err)
+	}
+	expected := jwt.Expected{Issuer: k.issuer, AnyAudience: jwt.Audience{k.oauth.ClientID}, Time: k.now()}
+	if err := claims.ValidateWithLeeway(expected, clockSkew); err != nil {
+		return "", fmt.Errorf("%w: %v", signin.ErrInvalidLogoutToken, err)
+	}
+	if _, ok := claims.Events[backChannelLogout]; !ok || claims.IssuedAt == nil || claims.Nonce != nil || claims.LoginSession == "" {
+		return "", fmt.Errorf("%w: not a logout token for a login session", signin.ErrInvalidLogoutToken)
+	}
+	return claims.LoginSession, nil
+}
+
 // keySet holds the realm's keys, which it fetches from Keycloak's keys endpoint on first use and again
 // for a key that it does not hold, and verifies an ID token's signature against them. go-oidc reports
 // every failure of a key set alike, so a fetch that fails is also recorded in the request's context,
@@ -148,7 +200,14 @@ type keySet struct {
 	client *http.Client
 	mu     sync.Mutex
 	keys   jose.JSONWebKeySet
+	// fetched is when the keys were last fetched. A token that names a key that the set does not
+	// hold fetches them at most once in refetchInterval, so that tokens of unknown keys, which any
+	// caller of the back-channel logout can send, do not make Identity call Keycloak for each.
+	fetched time.Time
 }
+
+// refetchInterval is the shortest time between two fetches of the realm's keys.
+const refetchInterval = time.Second
 
 // VerifySignature verifies raw's signature with RS256 and returns its payload.
 func (s *keySet) VerifySignature(ctx context.Context, raw string) ([]byte, error) {
@@ -173,12 +232,15 @@ func (s *keySet) key(ctx context.Context, kid string) (*jose.JSONWebKey, error) 
 	if found := s.keys.Key(kid); len(found) > 0 {
 		return &found[0], nil
 	}
+	if time.Since(s.fetched) < refetchInterval {
+		return nil, fmt.Errorf("the realm has no key %q", kid)
+	}
 	keys, err := s.fetch(ctx)
 	if err != nil {
 		recordKeyFailure(ctx, err)
 		return nil, err
 	}
-	s.keys = keys
+	s.keys, s.fetched = keys, time.Now()
 	if found := s.keys.Key(kid); len(found) > 0 {
 		return &found[0], nil
 	}

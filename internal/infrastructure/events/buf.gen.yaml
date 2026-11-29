@@ -1,0 +1,9 @@
+# The Go types of the principal event family, generated from the contracts module by buf with
+# protoc-gen-go at pinned versions, and committed under gen/ (Identity ADR 0009).
+version: v2
+plugins:
+  - local: ["go", "run", "google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.12"]
+    out: .
+    opt:
+      - Mcontelys/identity/v1/principal.proto=github.com/ancyloce/contelys-cloud-identity/internal/infrastructure/events/gen
+      - module=github.com/ancyloce/contelys-cloud-identity/internal/infrastructure/events

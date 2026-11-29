@@ -8,3 +8,7 @@ VALUES (@state_digest, @cookie_digest, @verifier, @nonce, @return_path, @expires
 DELETE FROM sign_in_attempt
 WHERE state_digest = @state_digest AND cookie_digest = @cookie_digest
 RETURNING verifier, nonce, return_path, expires_at;
+
+-- name: DeleteExpiredAttempts :execrows
+-- Removes the sign-in attempts that can no longer be completed (design section 08).
+DELETE FROM sign_in_attempt WHERE expires_at <= @now;
