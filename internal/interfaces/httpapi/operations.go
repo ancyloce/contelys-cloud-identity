@@ -8,6 +8,8 @@ import (
 	"log/slog"
 	"mime"
 	"net/http"
+	"regexp"
+	"slices"
 
 	openapi_types "github.com/oapi-codegen/runtime/types"
 
@@ -18,6 +20,7 @@ import (
 	"github.com/ancyloce/contelys-cloud-identity/internal/application/registration"
 	"github.com/ancyloce/contelys-cloud-identity/internal/application/signin"
 	"github.com/ancyloce/contelys-cloud-identity/internal/application/tokens"
+	model "github.com/ancyloce/contelys-cloud-identity/internal/domain/principals"
 	"github.com/ancyloce/contelys-cloud-identity/internal/domain/registrations"
 	"github.com/ancyloce/contelys-cloud-identity/internal/domain/sessions"
 	"github.com/ancyloce/contelys-cloud-identity/internal/interfaces/httpapi/gen"
@@ -30,6 +33,7 @@ type UseCases struct {
 	Registration registration.Service
 	Principals   principals.Service
 	KeySet       tokens.KeySet
+	Workloads    tokens.Workloads
 	// Logger records why an operation could not be completed, which its answer never says.
 	Logger *slog.Logger
 }
@@ -85,21 +89,28 @@ func (o operations) Register(w http.ResponseWriter, r *http.Request) {
 // registrationBody reads the body of a registration request, a JSON object with the one member
 // address and nothing else, and returns the address.
 func registrationBody(w http.ResponseWriter, r *http.Request) (string, bool) {
-	if media, _, err := mime.ParseMediaType(r.Header.Get("Content-Type")); err != nil || media != "application/json" {
-		return "", false
-	}
-	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, registrationLimit))
-	decoder.DisallowUnknownFields()
 	var body struct {
 		Address *string `json:"address"`
 	}
-	if err := decoder.Decode(&body); err != nil || body.Address == nil {
-		return "", false
-	}
-	if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
+	if !decodeJSON(w, r, registrationLimit, &body) || body.Address == nil {
 		return "", false
 	}
 	return *body.Address, true
+}
+
+// decodeJSON reads the body of r, of at most limit bytes, into body, and reports whether it is one
+// JSON value of the media type application/json with no member that body lacks.
+func decodeJSON(w http.ResponseWriter, r *http.Request, limit int64, body any) bool {
+	if media, _, err := mime.ParseMediaType(r.Header.Get("Content-Type")); err != nil || media != "application/json" {
+		return false
+	}
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, limit))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(body); err != nil {
+		return false
+	}
+	_, err := decoder.Token()
+	return errors.Is(err, io.EOF)
 }
 
 // StartSignIn records an attempt, binds it to the browser with the cookie __Host-sign-in, which is
@@ -247,9 +258,121 @@ func (o operations) GetKeys(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(set)
 }
 
-func (operations) IssueWorkloadToken(w http.ResponseWriter, r *http.Request) { unavailable(w, r) }
+// workloadTokenBodyLimit is the largest body that a request for a workload token may have.
+const workloadTokenBodyLimit = 1 << 10
 
-func (operations) LookUpPrincipals(w http.ResponseWriter, r *http.Request) { unavailable(w, r) }
+// IssueWorkloadToken issues a deployable that authenticates with HTTP Basic, made of its slug and its
+// secret, a workload token for the one target that the body names (design section 06). An unknown slug
+// or a wrong secret is answered 401 credentials_invalid, and a pair that no access file lists 403
+// target_not_permitted. No answer and no log line carries the secret or the token.
+func (o operations) IssueWorkloadToken(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	caller, secret, ok := r.BasicAuth()
+	if !ok {
+		credentialsInvalid(w, r)
+		return
+	}
+	target, ok := workloadTokenBody(w, r)
+	if !ok {
+		writeProblem(w, r, http.StatusBadRequest, gen.IdentityErrorCodeInvalidRequest, invalidRequestTitle)
+		return
+	}
+	issued, err := o.Workloads.Issue(caller, secret, target)
+	switch {
+	case errors.Is(err, tokens.ErrCredentialsInvalid):
+		// The slug is the caller's own text, so it is recorded only in the form of a slug.
+		if !tokens.IsSlug(caller) {
+			caller = ""
+		}
+		o.Logger.InfoContext(r.Context(), "a workload token was refused", "code", gen.IdentityErrorCodeCredentialsInvalid, "caller", caller)
+		credentialsInvalid(w, r)
+	case errors.Is(err, tokens.ErrTargetNotPermitted):
+		o.Logger.InfoContext(r.Context(), "a workload token was refused", "code", gen.IdentityErrorCodeTargetNotPermitted, "caller", caller, "target", target)
+		writeProblem(w, r, http.StatusForbidden, gen.IdentityErrorCodeTargetNotPermitted, targetNotPermittedTitle)
+	case err != nil:
+		o.failed(w, r, "issueWorkloadToken", err)
+	default:
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(gen.WorkloadToken{Token: issued.Token, ExpiresAt: issued.ExpiresAt.UTC()})
+	}
+}
+
+// credentialsInvalid answers a request for a workload token whose slug or secret is wrong, and asks
+// for HTTP Basic, as a 401 answer must name a scheme.
+func credentialsInvalid(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("WWW-Authenticate", `Basic realm="identity"`)
+	writeProblem(w, r, http.StatusUnauthorized, gen.IdentityErrorCodeCredentialsInvalid, credentialsInvalidTitle)
+}
+
+// workloadTokenBody reads the body of a request for a workload token, a JSON object with the one member
+// target, a deployable's slug, and returns the target.
+func workloadTokenBody(w http.ResponseWriter, r *http.Request) (string, bool) {
+	var body struct {
+		Target *string `json:"target"`
+	}
+	if !decodeJSON(w, r, workloadTokenBodyLimit, &body) || body.Target == nil || !tokens.IsSlug(*body.Target) {
+		return "", false
+	}
+	return *body.Target, true
+}
+
+// lookupMaxPrincipals is the most identifiers that a lookup may hold in Identity's contract, and
+// lookupBodyLimit the largest body that it may have.
+const (
+	lookupMaxPrincipals = 100
+	lookupBodyLimit     = 16 << 10
+)
+
+// principalID is the form of a principal's identifier in Identity's contract.
+var principalID = regexp.MustCompile(`^[A-Za-z0-9-]{1,64}$`)
+
+// LookUpPrincipals answers 1 to 100 distinct identifiers of principals for a deployable whose workload
+// token, which the router verified, permits the lookup (design section 08). Each identifier is
+// answered once: with its principal's state, and its name and address unless it is erased, or among
+// the unknown ones. No error answer and no log line carries a name or an address.
+func (o operations) LookUpPrincipals(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	ids, ok := lookupBody(w, r)
+	if !ok {
+		writeProblem(w, r, http.StatusBadRequest, gen.IdentityErrorCodeInvalidRequest, invalidRequestTitle)
+		return
+	}
+	lookup, err := o.Principals.LookUp(r.Context(), ids)
+	if err != nil {
+		o.failed(w, r, "lookUpPrincipals", err)
+		return
+	}
+	result := gen.PrincipalLookupResult{Principals: []gen.FoundPrincipal{}, Unknown: lookup.Unknown}
+	for _, principal := range lookup.Found {
+		found := gen.FoundPrincipal{Id: principal.ID, State: gen.PrincipalState(principal.State)}
+		if principal.State != model.Erased {
+			address := openapi_types.Email(principal.Address)
+			found.Name, found.Address = &principal.Name, &address
+		}
+		result.Principals = append(result.Principals, found)
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(result)
+}
+
+// lookupBody reads the body of a lookup, a JSON object with the one member principals, which lists 1 to
+// 100 distinct identifiers of principals, and returns them.
+func lookupBody(w http.ResponseWriter, r *http.Request) ([]string, bool) {
+	var body struct {
+		Principals []string `json:"principals"`
+	}
+	if !decodeJSON(w, r, lookupBodyLimit, &body) || len(body.Principals) == 0 || len(body.Principals) > lookupMaxPrincipals {
+		return nil, false
+	}
+	for n, id := range body.Principals {
+		if !principalID.MatchString(id) || slices.Contains(body.Principals[:n], id) {
+			return nil, false
+		}
+	}
+	return body.Principals, true
+}
 
 // logoutTokenLimit is the longest logout token that the contract accepts, and logoutBodyLimit the
 // largest body of a back-channel logout.
