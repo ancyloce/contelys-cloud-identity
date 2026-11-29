@@ -114,6 +114,35 @@ func SigningKey(t testing.TB) []byte {
 	return pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: pkcs8})
 }
 
+// ParseSigningKey reads a signing key in PKCS #8 PEM, as SigningKey writes it.
+func ParseSigningKey(t testing.TB, privatePEM []byte) ed25519.PrivateKey {
+	t.Helper()
+	block, _ := pem.Decode(privatePEM)
+	if block == nil {
+		t.Fatal("no PEM block")
+	}
+	key, err := x509.ParsePKCS8PrivateKey(block.Bytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ed, ok := key.(ed25519.PrivateKey)
+	if !ok {
+		t.Fatalf("a %T, not an Ed25519 key", key)
+	}
+	return ed
+}
+
+// PublicKey returns the public half of a signing key in PKCS #8 PEM as PKIX PEM, the form of a key
+// that Identity publishes while a key rotates (design section 12).
+func PublicKey(t testing.TB, privatePEM []byte) []byte {
+	t.Helper()
+	public, err := x509.MarshalPKIXPublicKey(ParseSigningKey(t, privatePEM).Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: public})
+}
+
 func serial() *big.Int {
 	n, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
 	if err != nil {

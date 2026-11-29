@@ -338,11 +338,7 @@ func (i *identity) complete(t *testing.T, callback *url.URL, cookie string) sign
 // Identity's key set.
 func (i *identity) recipient(t *testing.T) *tokens.Verifier {
 	t.Helper()
-	return tokens.New(tokens.Options{
-		KeySet:     i.url(t, "/internal/v1/keys"),
-		Client:     &http.Client{Transport: &http.Transport{TLSClientConfig: trust(identityName)}, Timeout: 10 * time.Second},
-		Deployable: "projects",
-	})
+	return i.recipientAt(t, "projects")
 }
 
 // keySet lists the key IDs of Identity's key set, which any caller reads without a token.

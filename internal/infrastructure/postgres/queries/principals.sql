@@ -36,3 +36,9 @@ RETURNING authority_version, revision;
 SELECT id, state, authority_version, revision, name, address, limit_key
 FROM principal
 WHERE id = @id;
+
+-- name: FindPrincipals :many
+-- The principals of a lookup that exist, in no particular order (design section 08).
+SELECT id, state, authority_version, revision, name, address, limit_key
+FROM principal
+WHERE id = ANY(@ids::text[]);

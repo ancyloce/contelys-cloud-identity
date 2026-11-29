@@ -69,6 +69,41 @@ func (q *Queries) FindPrincipalBySubject(ctx context.Context, arg FindPrincipalB
 	return i, err
 }
 
+const findPrincipals = `-- name: FindPrincipals :many
+SELECT id, state, authority_version, revision, name, address, limit_key
+FROM principal
+WHERE id = ANY($1::text[])
+`
+
+// The principals of a lookup that exist, in no particular order (design section 08).
+func (q *Queries) FindPrincipals(ctx context.Context, ids []string) ([]Principal, error) {
+	rows, err := q.db.Query(ctx, findPrincipals, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []Principal
+	for rows.Next() {
+		var i Principal
+		if err := rows.Scan(
+			&i.ID,
+			&i.State,
+			&i.AuthorityVersion,
+			&i.Revision,
+			&i.Name,
+			&i.Address,
+			&i.LimitKey,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const insertPrincipal = `-- name: InsertPrincipal :exec
 INSERT INTO principal (id, state, authority_version, revision, name, address, limit_key)
 VALUES ($1, $2, $3, $4, $5, $6, $7)

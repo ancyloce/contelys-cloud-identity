@@ -50,17 +50,6 @@ func (s Sessions) Seen(ctx context.Context, cookie string, now time.Time) error 
 	})
 }
 
-// Create records a new session under the digest of its cookie's value, which is never stored.
-func (s Sessions) Create(ctx context.Context, session sessions.Session, cookie string) error {
-	return s.db.queries.InsertSession(ctx, gen.InsertSessionParams{
-		Digest:       sessions.Digest(cookie),
-		ID:           session.ID,
-		PrincipalID:  session.Principal,
-		LoginSession: session.LoginSession,
-		SignedInAt:   timestamp(session.SignedInAt),
-	})
-}
-
 // Attempts is the store of sign-in attempts.
 type Attempts struct{ db *Database }
 
@@ -115,6 +104,19 @@ func (p Principals) Find(ctx context.Context, id string) (principals.Principal, 
 		return principals.Principal{}, false, err
 	}
 	return principal(row), true, nil
+}
+
+// FindAll returns the principals that ids name and that exist, in no particular order.
+func (p Principals) FindAll(ctx context.Context, ids []string) ([]principals.Principal, error) {
+	rows, err := p.db.queries.FindPrincipals(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
+	found := make([]principals.Principal, 0, len(rows))
+	for _, row := range rows {
+		found = append(found, principal(row))
+	}
+	return found, nil
 }
 
 func principal(row gen.Principal) principals.Principal {

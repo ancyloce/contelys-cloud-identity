@@ -32,10 +32,9 @@ import (
 	"github.com/ancyloce/contelys-cloud-libs-service/tokens"
 
 	"github.com/ancyloce/contelys-cloud-identity/internal/application/admission"
-	"github.com/ancyloce/contelys-cloud-identity/internal/application/principals"
 	"github.com/ancyloce/contelys-cloud-identity/internal/application/registration"
 	"github.com/ancyloce/contelys-cloud-identity/internal/application/signin"
-	keysets "github.com/ancyloce/contelys-cloud-identity/internal/application/tokens"
+	"github.com/ancyloce/contelys-cloud-identity/internal/application/tokens"
 	"github.com/ancyloce/contelys-cloud-identity/internal/infrastructure/keycloak"
 	"github.com/ancyloce/contelys-cloud-identity/internal/infrastructure/postgres"
 	"github.com/ancyloce/contelys-cloud-identity/internal/infrastructure/signing"
@@ -71,6 +70,14 @@ type settings struct {
 		// Ed25519 key in PKCS #8 PEM (ADR 0052).
 		Internal string `yaml:"internal"`
 		Workload string `yaml:"workload"`
+		// Published names the public keys of each kind, each an Ed25519 key in PKIX PEM, that the
+		// key set publishes beside the signing keys while a key rotates: the new key before it
+		// signs, and then the old key until the tokens that it signed have expired (design section
+		// 12).
+		Published struct {
+			Internal []string `yaml:"internal"`
+			Workload []string `yaml:"workload"`
+		} `yaml:"published"`
 	} `yaml:"signing_keys"`
 	// ApplicationOrigin is the origin of the authoring app, such as https://app.example.test, whose
 	// paths a sign-in returns to and whose callback Keycloak redirects to.
@@ -92,11 +99,6 @@ type settings struct {
 		AdminClientID         string `yaml:"admin_client_id"`
 		AdminClientSecretFile string `yaml:"admin_client_secret_file"`
 	} `yaml:"keycloak"`
-	Kafka struct {
-		// Brokers are the addresses of Kafka's brokers, to which the relay publishes Identity's
-		// events (design section 08).
-		Brokers []string `yaml:"brokers"`
-	} `yaml:"kafka"`
 }
 
 func validate(s settings) error {
@@ -115,15 +117,10 @@ func validate(s settings) error {
 		{"keycloak.realm", s.Keycloak.Realm},
 		{"keycloak.client_id", s.Keycloak.ClientID},
 		{"keycloak.client_secret_file", s.Keycloak.ClientSecretFile},
-		{"keycloak.admin_client_id", s.Keycloak.AdminClientID},
-		{"keycloak.admin_client_secret_file", s.Keycloak.AdminClientSecretFile},
 	} {
 		if setting.value == "" {
 			return fmt.Errorf("%s is required", setting.name)
 		}
-	}
-	if len(s.Kafka.Brokers) == 0 || slices.Contains(s.Kafka.Brokers, "") {
-		return errors.New("kafka.brokers is required, and names no empty address")
 	}
 	return nil
 }
@@ -268,11 +265,8 @@ func serve(ctx context.Context, args []string, out io.Writer) int {
 		return 1
 	}
 	defer database.Close()
+	go migrate(ctx, database, logger)
 	keys := signing.NewKeys(values.SigningKeys.Internal, values.SigningKeys.Workload)
-	// A browser's Origin never ends with a slash.
-	applicationOrigin := strings.TrimSuffix(values.ApplicationOrigin, "/")
-	// Identity trusts only the installation's certificate authority (ADR 0039).
-	keycloakClient := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: authority}}, Timeout: keycloakTimeout}
 	authorizationServer := keycloak.New(keycloak.Settings{
 		PublicURL:        values.Keycloak.PublicURL,
 		InternalURL:      values.Keycloak.InternalURL,
@@ -351,13 +345,11 @@ func serve(ctx context.Context, args []string, out io.Writer) int {
 		Admission: admission.Service{
 			Sessions: database.Sessions(), Tokens: keys, ApplicationOrigin: applicationOrigin, Now: time.Now,
 		},
-		Registration: registering,
-		Principals:   principals.Service{Store: database.Principals()},
-		KeySet:       keysets.KeySet{Signer: keys},
-		Logger:       logger,
-	}, verifier,
-		// Readiness says that Identity can decide admission (design section 12). Whether the relay
-		// publishes is a signal that does not take the instance out of routing.
+		Admission: admission.Service{Sessions: database.Sessions(), Tokens: keys, Now: time.Now},
+		KeySet:    tokens.KeySet{Signer: keys},
+		Logger:    logger,
+	},
+		// Readiness says that Identity can decide admission (design section 12).
 		health.Check{Name: "database", Required: true, Run: database.Check},
 		health.Check{Name: "signing-keys", Required: true, Run: keys.Check},
 		health.Check{Name: "relay", Required: false, Run: relay.Check},
