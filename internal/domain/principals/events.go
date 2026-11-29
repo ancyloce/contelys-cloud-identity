@@ -3,13 +3,18 @@ package principals
 // EventKind names an event of the principal family (design section 08).
 type EventKind int
 
-// The events of the principal family that Identity publishes so far. The disable, enable and erasure
-// of T17 to T19 add theirs.
+// The events of the principal family.
 const (
 	// Registered is the first sign-in that created the principal.
 	Registered EventKind = iota + 1
 	// SessionEnded is a session of the principal that ended, for any cause.
 	SessionEnded
+	// PrincipalDisabled is a disable that committed, or the disable with which an erasure starts.
+	PrincipalDisabled
+	// PrincipalEnabled is an enable that committed.
+	PrincipalEnabled
+	// PrincipalErased is an erasure that completed.
+	PrincipalErased
 )
 
 // Event is a change of a principal that the principal family publishes. Every event raises the
