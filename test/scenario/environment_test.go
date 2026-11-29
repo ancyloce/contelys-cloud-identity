@@ -14,10 +14,13 @@ import (
 	"cmp"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -205,9 +208,24 @@ func (s *scenarioDatabase) exec(t *testing.T, sql string, arguments ...any) {
 }
 
 // inputs is what one Identity instance reads, in a directory that it mounts at /etc/identity: its
-// configuration, its certificate and the trust store, and its secrets as files (ADR 0020).
+// configuration with the access files of the scenario's set, its certificate and the trust store, and
+// its secrets as files (ADR 0020).
 type inputs struct {
-	dir string
+	// revision is the configuration revision that the file carries, which a rotation changes.
+	dir, databaseURL, revision string
+	// secrets holds the secrets of the scenario's deployables by their slugs, those whose digests the
+	// configuration holds: one for each, or two while one rotates (design section 06).
+	secrets map[string][]string
+	// keys names the files of the signing keys that the configuration names, which a rotation changes:
+	// the key that signs each kind, and the public keys that the key set publishes beside them.
+	keys keyFiles
+}
+
+// keyFiles are the paths of signing keys in the inputs: the private key that signs each kind of token,
+// and the public keys that are published while a key rotates (design section 12).
+type keyFiles struct {
+	internal, workload                   string
+	publishedInternal, publishedWorkload []string
 }
 
 // The paths of the inputs, relative to the directory.
@@ -221,12 +239,37 @@ const (
 	identityCertificate = "tls/identity.crt"
 	identityKey         = "tls/identity.key"
 	trustStore          = "tls/ca.crt"
+	accessFiles         = "access"
 )
+
+// The access files of the scenarios' set, as the deployment renders them from the shared contracts
+// (Identity ADR 0009). Identity's own is the one of the contracts. Projects stands for a registered
+// domain service, with an operation of its own besides the shared one.
+const (
+	identityAccess = `protected_writes: false
+operations:
+  lookUpPrincipals: [notifications, organization-access]
+`
+	projectsAccess = `protected_writes: true
+operations:
+  installMinimumAuthorityVersion: [identity, organization-access]
+  readProject: [sites, organization-access]
+`
+)
+
+// deployables are the deployables of the scenarios that request workload tokens with a secret.
+var deployables = []string{"notifications", "organization-access", "sites"}
 
 // newInputs writes a complete set of inputs for an instance whose database is at databaseURL.
 func newInputs(t *testing.T, databaseURL string) *inputs {
 	t.Helper()
-	in := &inputs{dir: t.TempDir()}
+	in := &inputs{dir: t.TempDir(), databaseURL: databaseURL, revision: revision, secrets: map[string][]string{},
+		keys: keyFiles{internal: internalSigningKey, workload: workloadSigningKey}}
+	for _, slug := range deployables {
+		in.secrets[slug] = []string{rand.Text()}
+	}
+	in.write(t, accessFiles+"/identity.yaml", []byte(identityAccess))
+	in.write(t, accessFiles+"/projects.yaml", []byte(projectsAccess))
 	certificate, key, _ := ca.Issue(t, identityName)
 	in.write(t, identityCertificate, certificate)
 	in.write(t, identityKey, key)
@@ -238,6 +281,39 @@ func newInputs(t *testing.T, databaseURL string) *inputs {
 	// identity and identity-admin.
 	in.write(t, keycloakSecret, []byte(rand.Text()))
 	in.write(t, keycloakAdminSecret, []byte(rand.Text()))
+	in.writeConfig(t)
+	return in
+}
+
+// writeConfig writes the configuration of the inputs, with the digests of the deployables' secrets and
+// the signing keys.
+func (in *inputs) writeConfig(t *testing.T) {
+	t.Helper()
+	var published strings.Builder
+	if len(in.keys.publishedInternal)+len(in.keys.publishedWorkload) > 0 {
+		published.WriteString("  published:\n")
+		for _, kind := range []struct {
+			name  string
+			files []string
+		}{{"internal", in.keys.publishedInternal}, {"workload", in.keys.publishedWorkload}} {
+			paths := make([]string, len(kind.files))
+			for n, file := range kind.files {
+				paths[n] = fmt.Sprintf("%q", inputsDir+"/"+file)
+			}
+			fmt.Fprintf(&published, "    %s: [%s]\n", kind.name, strings.Join(paths, ", "))
+		}
+	}
+	var digests strings.Builder
+	for _, slug := range slices.Sorted(maps.Keys(in.secrets)) {
+		fmt.Fprintf(&digests, "  %s: [", slug)
+		for n, secret := range in.secrets[slug] {
+			if n > 0 {
+				digests.WriteString(", ")
+			}
+			fmt.Fprintf(&digests, "%q", digest(secret))
+		}
+		digests.WriteString("]\n")
+	}
 	in.write(t, configFile, []byte(fmt.Sprintf(`revision: %s
 listen: ":8443"
 tls:
@@ -250,7 +326,7 @@ database:
 signing_keys:
   internal: %[2]s/%[8]s
   workload: %[2]s/%[9]s
-application_origin: %[10]s
+%[21]sapplication_origin: %[10]s
 keycloak:
   public_url: https://%[11]s
   internal_url: https://%[12]s:8443
@@ -261,10 +337,18 @@ keycloak:
   admin_client_secret_file: %[2]s/%[17]s
 kafka:
   brokers: ["%[18]s:9092"]
-`, revision, inputsDir, identityCertificate, identityKey, trustStore, databaseURL, databasePassword,
-		internalSigningKey, workloadSigningKey, applicationOrigin, authenticationHostname, keycloakName, realmName,
-		identityClientID, keycloakSecret, adminClientID, keycloakAdminSecret, kafkaName)))
-	return in
+access_files: %[2]s/%[19]s
+secret_digests:
+%[20]s`, in.revision, inputsDir, identityCertificate, identityKey, trustStore, in.databaseURL, databasePassword,
+		in.keys.internal, in.keys.workload, applicationOrigin, authenticationHostname, keycloakName, realmName,
+		identityClientID, keycloakSecret, adminClientID, keycloakAdminSecret, kafkaName, accessFiles, digests.String(), published.String())))
+}
+
+// digest is the digest of a deployable's secret that Identity's configuration holds: SHA-256 in
+// lowercase hex (design section 06).
+func digest(secret string) string {
+	sum := sha256.Sum256([]byte(secret))
+	return hex.EncodeToString(sum[:])
 }
 
 // write writes one input file, readable for the user that Identity runs as, as a deployment gives it.
@@ -308,9 +392,10 @@ func (in *inputs) remove(t *testing.T, name string) {
 	}
 }
 
-// identity is one running Identity instance.
+// identity is one running Identity instance, with the inputs that it mounts.
 type identity struct {
 	container *testcontainers.DockerContainer
+	inputs    *inputs
 }
 
 // startIdentity starts an Identity instance that mounts in, and waits until it is live, which says
@@ -339,7 +424,17 @@ func startIdentity(t *testing.T, in *inputs) *identity {
 	if err != nil {
 		t.Fatalf("start Identity: %v", err)
 	}
-	return &identity{container: c.(*testcontainers.DockerContainer)}
+	return &identity{container: c.(*testcontainers.DockerContainer), inputs: in}
+}
+
+// stop stops the instance as a rolling restart does, with SIGTERM, and leaves the container to the
+// scenario's cleanup.
+func (i *identity) stop(t *testing.T) {
+	t.Helper()
+	timeout := 15 * time.Second
+	if err := i.container.Stop(context.Background(), &timeout); err != nil {
+		t.Fatalf("stop Identity: %v", err)
+	}
 }
 
 // printLogs shows the container's logs when the scenario failed.
