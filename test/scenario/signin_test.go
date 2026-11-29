@@ -199,6 +199,18 @@ func TestTwoCallbacksForTheSameSubjectGiveOnePrincipal(t *testing.T) {
 	if len(sessions) != callbacks {
 		t.Errorf("%d sign-ins give %d sessions, want one each", callbacks, len(sessions))
 	}
+
+	// The first sign-in's transaction published the one PrincipalRegistered, at revision 1.
+	for principal := range principals {
+		eventsOf(t, principal, time.Minute, func(events []published) bool { return len(events) >= 1 })
+		time.Sleep(3 * time.Second)
+		registered := ofType(eventsOf(t, principal, time.Minute, always), principalRegistered)
+		if len(registered) != 1 || registered[0].Revision != 1 || registered[0].AuthorityVersion != 1 {
+			t.Errorf("%d sign-ins of one subject published %+v, want one PrincipalRegistered at revision 1", callbacks, registered)
+		} else {
+			expectCloudEvent(t, registered[0])
+		}
+	}
 }
 
 // A sign-in returns only to a path of the application origin, so that no link can send a person who
@@ -215,15 +227,65 @@ func TestASignInReturnsOnlyToAPathOfTheApplication(t *testing.T) {
 }
 
 // signInEnvironment is an Identity instance that is ready and signs browsers in through the run's
-// Keycloak, as the realm's client identity.
+// Keycloak, as the realm's client identity, with a database of its own.
 func signInEnvironment(t *testing.T) (*keycloak, *identity) {
 	t.Helper()
 	k := startKeycloak(t)
-	in := newInputs(t, sharedPostgres.create(t))
+	return k, startSignedInIdentity(t, k, sharedPostgres.create(t))
+}
+
+// startSignedInIdentity starts an instance on the database at databaseURL with the secrets of the
+// realm's clients identity and identity-admin, and waits until it is ready.
+func startSignedInIdentity(t *testing.T, k *keycloak, databaseURL string) *identity {
+	t.Helper()
+	in := newInputs(t, databaseURL)
 	in.write(t, keycloakSecret, []byte(k.identitySecret))
+	in.write(t, keycloakAdminSecret, []byte(k.adminSecret))
 	instance := startIdentity(t, in)
 	instance.becomesReady(t, "before the sign-in")
-	return k, instance
+	return instance
+}
+
+// signedIn is a browser that signed in: the value of its session cookie, the principal and the
+// session that its internal token names, and the person's address and password.
+type signedIn struct {
+	cookie, principal, session string
+	address, password          string
+}
+
+// signIn signs a new person in through Identity and Keycloak, and reads the principal and the session
+// from the internal token of the browser's first request.
+func (i *identity) signIn(t *testing.T, k *keycloak) signedIn {
+	t.Helper()
+	address, password := k.person(t)
+	return i.signInAs(t, k, address, password)
+}
+
+// signInAs signs the person with address and password in, as signIn does.
+func (i *identity) signInAs(t *testing.T, k *keycloak, address, password string) signedIn {
+	t.Helper()
+	started := i.startSignIn(t, "/")
+	completed := i.complete(t, k.authorize(t, started.location, address, password), started.cookie.Value)
+	if completed.session == nil {
+		t.Fatalf("the callback answered %d %s without a session", completed.answer.StatusCode, completed.body)
+	}
+	browser := signedIn{cookie: completed.session.Value, address: address, password: password}
+	claims := i.admitted(t, browser.cookie)
+	browser.principal, browser.session = claims.Principal, claims.Session
+	return browser
+}
+
+// admitted authenticates a request with the session cookie, and returns the claims of the internal
+// token that admits it, as a recipient verifies them.
+func (i *identity) admitted(t *testing.T, cookie string) tokens.Internal {
+	t.Helper()
+	_, answer, body := i.authenticate(t, cookie)
+	token, _ := strings.CutPrefix(answer.Header.Get("Authorization"), "Bearer ")
+	claims, err := i.recipient(t).Internal(context.Background(), token)
+	if answer.StatusCode != http.StatusOK || err != nil {
+		t.Fatalf("the admission answered %d %s: %v", answer.StatusCode, body, err)
+	}
+	return claims
 }
 
 // person creates an account of the realm with a password, as the test fixture does (Q12 of the plan).
@@ -276,11 +338,7 @@ func (i *identity) complete(t *testing.T, callback *url.URL, cookie string) sign
 // Identity's key set.
 func (i *identity) recipient(t *testing.T) *tokens.Verifier {
 	t.Helper()
-	return tokens.New(tokens.Options{
-		KeySet:     i.url(t, "/internal/v1/keys"),
-		Client:     &http.Client{Transport: &http.Transport{TLSClientConfig: trust(identityName)}, Timeout: 10 * time.Second},
-		Deployable: "projects",
-	})
+	return i.recipientAt(t, "projects")
 }
 
 // keySet lists the key IDs of Identity's key set, which any caller reads without a token.

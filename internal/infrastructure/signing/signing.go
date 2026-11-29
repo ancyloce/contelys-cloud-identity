@@ -1,6 +1,6 @@
 // Package signing holds Identity's two signing keys, one for internal tokens and one for workload
-// tokens, each an Ed25519 key that reaches Identity as a file (ADR 0020, ADR 0052), and signs tokens
-// with them as JSON Web Tokens.
+// tokens, each an Ed25519 key that reaches Identity as a file (ADR 0020, ADR 0052), signs tokens with
+// them as JSON Web Tokens, and publishes their keys with the further public keys of a rotation.
 package signing
 
 import (
@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"sync/atomic"
 
 	"github.com/go-jose/go-jose/v4"
@@ -21,46 +22,61 @@ import (
 	"github.com/ancyloce/contelys-cloud-identity/internal/application/tokens"
 )
 
-// The issuer and the audience of every internal token, fixed in Identity's contract (design section
-// 05), and the type that tells an internal token from a workload token.
+// The issuer of every token and the audience of every internal token, fixed in Identity's contract
+// (design sections 05 and 06), the types that tell the two kinds apart, and the prefix of a
+// deployable's slug in a workload token's sub and aud.
 const (
 	issuer           = "urn:contelys:identity"
 	internalAudience = "urn:contelys:domain-services"
 	internalType     = "internal+jwt"
+	workloadType     = "workload+jwt"
+	deployableURN    = "urn:contelys:"
 )
 
-// Keys are the two signing keys, loaded from their files on first use.
-type Keys struct {
-	internalFile, workloadFile string
-	loaded                     atomic.Pointer[pair]
+// KeyFiles names the keys of one kind of token: the private key that signs, in PKCS #8 PEM, and the
+// public keys, in PKIX PEM, that the key set publishes beside it while a key rotates. The first
+// revision of a rotation publishes the new key, and the second signs with it and publishes the old
+// one, which a later revision removes once the tokens that it signed have expired (design section 12).
+type KeyFiles struct {
+	Signing   string
+	Published []string
 }
 
-// pair is the loaded keys, with the signer of internal tokens and the ID of its key.
-type pair struct {
-	internal, workload ed25519.PrivateKey
-	internalID         string
-	internalSigner     jose.Signer
+// Files names the key files of both kinds, each of which has keys of its own (ADR 0052).
+type Files struct {
+	Internal, Workload KeyFiles
+}
+
+// Keys are the signing keys and the published keys, loaded from their files on first use.
+type Keys struct {
+	files   Files
+	current atomic.Pointer[loaded]
+}
+
+// loaded is the keys as loaded: the signer of each kind, and the key set.
+type loaded struct {
+	internalSigner, workloadSigner jose.Signer
+	published                      []tokens.PublicKey
 }
 
 var _ tokens.Signer = (*Keys)(nil)
 
-// NewKeys returns the keys in internalFile and workloadFile, which are loaded by the first use that
-// finds both.
-func NewKeys(internalFile, workloadFile string) *Keys {
-	return &Keys{internalFile: internalFile, workloadFile: workloadFile}
+// NewKeys returns the keys in files, which are loaded by the first use that finds them all.
+func NewKeys(files Files) *Keys {
+	return &Keys{files: files}
 }
 
-// Check is the readiness signal of the signing keys: both are loaded. Until they are, each call reads
-// the files again, so that keys that arrive after the start make the instance ready without a
-// restart.
+// Check is the readiness signal of the signing keys: they and the published keys are loaded. Until
+// they are, each call reads the files again, so that keys that arrive after the start make the instance
+// ready without a restart.
 func (k *Keys) Check(context.Context) error {
-	_, err := k.current()
+	_, err := k.load()
 	return err
 }
 
 // SignInternal signs an internal token, with typ internal+jwt and the kid of the internal key.
 func (k *Keys) SignInternal(token tokens.Internal) (string, error) {
-	keys, err := k.current()
+	keys, err := k.load()
 	if err != nil {
 		return "", err
 	}
@@ -79,41 +95,95 @@ func (k *Keys) SignInternal(token tokens.Internal) (string, error) {
 	return jwt.Signed(keys.internalSigner).Claims(standard).Claims(private).Serialize()
 }
 
-// PublicKeys are the keys of the key set: the key that verifies internal tokens. The workload key
-// joins it with the workload tokens that it signs.
-func (k *Keys) PublicKeys() ([]tokens.PublicKey, error) {
-	keys, err := k.current()
+// SignWorkload signs a workload token, with typ workload+jwt and the kid of the workload key.
+func (k *Keys) SignWorkload(token tokens.Workload) (string, error) {
+	keys, err := k.load()
 	if err != nil {
-		return nil, err
+		return "", err
 	}
-	return []tokens.PublicKey{{ID: keys.internalID, Key: keys.internal.Public().(ed25519.PublicKey)}}, nil
+	standard := jwt.Claims{
+		Issuer:   issuer,
+		Subject:  deployableURN + token.Caller,
+		Audience: jwt.Audience{deployableURN + token.Target},
+		IssuedAt: jwt.NewNumericDate(token.IssuedAt),
+		Expiry:   jwt.NewNumericDate(token.Expiry),
+	}
+	private := struct {
+		Operations []string `json:"operations"`
+	}{token.Operations}
+	return jwt.Signed(keys.workloadSigner).Claims(standard).Claims(private).Serialize()
 }
 
-// current returns the loaded keys, and loads them when they are not loaded yet.
-func (k *Keys) current() (*pair, error) {
-	if keys := k.loaded.Load(); keys != nil {
+// PublicKeys are the keys of the key set: the key that verifies internal tokens and the key that
+// verifies workload tokens, with the published keys of each kind, each key once.
+func (k *Keys) PublicKeys() ([]tokens.PublicKey, error) {
+	keys, err := k.load()
+	if err != nil {
+		return nil, err
+	}
+	return keys.published, nil
+}
+
+// load returns the loaded keys, and loads them when they are not loaded yet.
+func (k *Keys) load() (*loaded, error) {
+	if keys := k.current.Load(); keys != nil {
 		return keys, nil
 	}
-	internal, err := read(k.internalFile)
+	keys := &loaded{}
+	internalID, err := keys.add(k.files.Internal, internalType, &keys.internalSigner)
 	if err != nil {
-		return nil, fmt.Errorf("the internal signing key: %w", err)
+		return nil, fmt.Errorf("the internal keys: %w", err)
 	}
-	workload, err := read(k.workloadFile)
+	workloadID, err := keys.add(k.files.Workload, workloadType, &keys.workloadSigner)
 	if err != nil {
-		return nil, fmt.Errorf("the workload signing key: %w", err)
+		return nil, fmt.Errorf("the workload keys: %w", err)
 	}
-	id, err := keyID(internal.Public().(ed25519.PublicKey))
+	// Each kind has a key of its own, so that a token of one kind cannot pass as the other (ADR 0052).
+	if internalID == workloadID {
+		return nil, errors.New("the internal and the workload signing keys are the same key")
+	}
+	k.current.CompareAndSwap(nil, keys)
+	return k.current.Load(), nil
+}
+
+// add reads the keys of one kind from files, publishes them, and sets signer to sign tokens of the
+// type typ with the signing key, whose ID it returns.
+func (l *loaded) add(files KeyFiles, typ jose.ContentType, signer *jose.Signer) (string, error) {
+	private, err := readPrivate(files.Signing)
 	if err != nil {
-		return nil, err
+		return "", fmt.Errorf("the signing key: %w", err)
 	}
-	signer, err := jose.NewSigner(
-		jose.SigningKey{Algorithm: jose.EdDSA, Key: jose.JSONWebKey{Key: internal, KeyID: id}},
-		(&jose.SignerOptions{}).WithType(internalType))
+	id, err := l.publish(private.Public().(ed25519.PublicKey))
 	if err != nil {
-		return nil, err
+		return "", err
 	}
-	k.loaded.CompareAndSwap(nil, &pair{internal: internal, workload: workload, internalID: id, internalSigner: signer})
-	return k.loaded.Load(), nil
+	if *signer, err = jose.NewSigner(
+		jose.SigningKey{Algorithm: jose.EdDSA, Key: jose.JSONWebKey{Key: private, KeyID: id}},
+		(&jose.SignerOptions{}).WithType(typ)); err != nil {
+		return "", err
+	}
+	for _, file := range files.Published {
+		public, err := readPublic(file)
+		if err != nil {
+			return "", fmt.Errorf("a published key: %w", err)
+		}
+		if _, err := l.publish(public); err != nil {
+			return "", err
+		}
+	}
+	return id, nil
+}
+
+// publish adds key to the key set, unless it is there already, and returns its ID.
+func (l *loaded) publish(key ed25519.PublicKey) (string, error) {
+	id, err := keyID(key)
+	if err != nil {
+		return "", err
+	}
+	if !slices.ContainsFunc(l.published, func(k tokens.PublicKey) bool { return k.ID == id }) {
+		l.published = append(l.published, tokens.PublicKey{ID: id, Key: key})
+	}
+	return id, nil
 }
 
 // keyID names a public key by its thumbprint of RFC 7638, so that the same key keeps its ID on every
@@ -126,17 +196,13 @@ func keyID(public ed25519.PublicKey) (string, error) {
 	return base64.RawURLEncoding.EncodeToString(thumbprint), nil
 }
 
-// read reads an Ed25519 private key in PKCS #8 PEM.
-func read(path string) (ed25519.PrivateKey, error) {
-	content, err := os.ReadFile(path)
+// readPrivate reads an Ed25519 private key in PKCS #8 PEM.
+func readPrivate(path string) (ed25519.PrivateKey, error) {
+	der, err := readPEM(path, "PRIVATE KEY")
 	if err != nil {
 		return nil, err
 	}
-	block, _ := pem.Decode(content)
-	if block == nil || block.Type != "PRIVATE KEY" {
-		return nil, errors.New("no PKCS #8 private key in PEM")
-	}
-	key, err := x509.ParsePKCS8PrivateKey(block.Bytes)
+	key, err := x509.ParsePKCS8PrivateKey(der)
 	if err != nil {
 		return nil, err
 	}
@@ -145,4 +211,34 @@ func read(path string) (ed25519.PrivateKey, error) {
 		return nil, fmt.Errorf("a %T, not an Ed25519 key", key)
 	}
 	return ed, nil
+}
+
+// readPublic reads an Ed25519 public key in PKIX PEM.
+func readPublic(path string) (ed25519.PublicKey, error) {
+	der, err := readPEM(path, "PUBLIC KEY")
+	if err != nil {
+		return nil, err
+	}
+	key, err := x509.ParsePKIXPublicKey(der)
+	if err != nil {
+		return nil, err
+	}
+	ed, ok := key.(ed25519.PublicKey)
+	if !ok {
+		return nil, fmt.Errorf("a %T, not an Ed25519 key", key)
+	}
+	return ed, nil
+}
+
+// readPEM reads the first PEM block of the file at path, which must be of the type kind.
+func readPEM(path, kind string) ([]byte, error) {
+	content, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	block, _ := pem.Decode(content)
+	if block == nil || block.Type != kind {
+		return nil, fmt.Errorf("no %s in PEM", kind)
+	}
+	return block.Bytes, nil
 }

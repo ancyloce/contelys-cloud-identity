@@ -38,11 +38,12 @@ const sharedLibrary = "github.com/ancyloce/contelys-cloud-libs-service"
 // the libraries of Identity ADR 0009, each in the layer that the table under "Layers" gives its kind.
 // A library that Identity adds is placed here, in its layer, with the record that adds it.
 var outside = map[string][]string{
-	// The framework is the standard library's router. Generated server code imports oapi-codegen's
-	// runtime, and the problem body takes its correlation ID from OpenTelemetry's trace, on which the
-	// shared library's telemetry is built.
+	// The frameworks are the standard library's router and, for the job handlers, River. Generated
+	// server code imports oapi-codegen's runtime, and the problem body takes its correlation ID from
+	// OpenTelemetry's trace, on which the shared library's telemetry is built.
 	"interfaces": {
 		sharedLibrary,
+		"github.com/riverqueue/river",
 		"github.com/oapi-codegen/runtime",
 		"go.opentelemetry.io/otel/trace",
 	},

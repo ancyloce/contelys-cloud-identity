@@ -10,12 +10,17 @@
 package scenario
 
 import (
+	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -90,6 +95,16 @@ func runWith(m *testing.M) (int, error) {
 		return 0, err
 	}
 	defer func() { _ = testcontainers.TerminateContainer(sharedPostgres.container) }()
+	err = startKafka(ctx)
+	defer func() { _ = testcontainers.TerminateContainer(kafkaContainer) }()
+	if err != nil {
+		return 0, fmt.Errorf("Kafka: %w", err)
+	}
+	err = startMailpit(ctx)
+	defer func() { _ = testcontainers.TerminateContainer(mailpit) }()
+	if err != nil {
+		return 0, fmt.Errorf("Mailpit: %w", err)
+	}
 	code := m.Run()
 	stopKeycloak()
 	return code, nil
@@ -119,11 +134,7 @@ func startPostgres(ctx context.Context, alias string) (*postgresServer, error) {
 }
 
 func (d *postgresServer) exec(ctx context.Context, sql string) error {
-	address, err := d.container.ConnectionString(ctx, "sslmode=disable")
-	if err != nil {
-		return err
-	}
-	conn, err := pgx.Connect(ctx, address)
+	conn, err := d.connect(ctx, "")
 	if err != nil {
 		return err
 	}
@@ -132,21 +143,89 @@ func (d *postgresServer) exec(ctx context.Context, sql string) error {
 	return err
 }
 
+// connect connects this process as the administrator to the database name, or to the administrator's
+// own when name is empty.
+func (d *postgresServer) connect(ctx context.Context, name string) (*pgx.Conn, error) {
+	address, err := d.container.ConnectionString(ctx, "sslmode=disable")
+	if err != nil {
+		return nil, err
+	}
+	config, err := pgx.ParseConfig(address)
+	if err != nil {
+		return nil, err
+	}
+	if name != "" {
+		config.Database = name
+	}
+	return pgx.ConnectConfig(ctx, config)
+}
+
 // create creates an empty database that the role identity owns, and returns the address at which
 // Identity reaches it, without a password.
 func (d *postgresServer) create(t *testing.T) string {
+	t.Helper()
+	return d.database(t).url
+}
+
+// scenarioDatabase is the database of one scenario, which Identity reaches at url.
+type scenarioDatabase struct {
+	server    *postgresServer
+	name, url string
+}
+
+// database creates an empty database that the role identity owns.
+func (d *postgresServer) database(t *testing.T) *scenarioDatabase {
 	t.Helper()
 	name := fmt.Sprintf("identity_%d", databases.Add(1))
 	if err := d.exec(context.Background(), "CREATE DATABASE "+name+" OWNER identity"); err != nil {
 		t.Fatal(err)
 	}
-	return fmt.Sprintf("postgres://identity@%s:5432/%s?sslmode=disable", d.alias, name)
+	return &scenarioDatabase{server: d, name: name, url: fmt.Sprintf("postgres://identity@%s:5432/%s?sslmode=disable", d.alias, name)}
+}
+
+// advance moves time forward by elapsed for every session in the database, as if that long had passed
+// since each sign-in and each request it last recorded. The scenarios cannot wait for the hour and
+// the twelve hours of the session's limits, so this stands in for the clock; every outcome is still
+// read from Identity's answers and events.
+func (s *scenarioDatabase) advance(t *testing.T, elapsed time.Duration) {
+	t.Helper()
+	s.exec(t, "UPDATE session SET signed_in_at = signed_in_at - make_interval(secs => $1), last_seen_at = last_seen_at - make_interval(secs => $1)",
+		elapsed.Seconds())
+}
+
+// exec runs sql in the database as the administrator.
+func (s *scenarioDatabase) exec(t *testing.T, sql string, arguments ...any) {
+	t.Helper()
+	ctx := context.Background()
+	conn, err := s.server.connect(ctx, s.name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(ctx)
+	if _, err := conn.Exec(ctx, sql, arguments...); err != nil {
+		t.Fatalf("%s: %v", sql, err)
+	}
 }
 
 // inputs is what one Identity instance reads, in a directory that it mounts at /etc/identity: its
-// configuration, its certificate and the trust store, and its secrets as files (ADR 0020).
+// configuration with the access files of the scenario's set, its certificate and the trust store, and
+// its secrets as files (ADR 0020).
 type inputs struct {
-	dir string
+	// revision is the configuration revision that the file carries, which a rotation changes.
+	dir, databaseURL, revision string
+	// secrets holds the secrets of the scenario's deployables by their slugs, those whose digests the
+	// configuration holds: one for each, or two while one rotates (design section 06).
+	secrets map[string][]string
+	// keys names the files of the signing keys that the configuration names, which a rotation changes:
+	// the key that signs each kind, and the public keys that the key set publishes beside them.
+	keys keyFiles
+}
+
+// keyFiles are the paths of signing keys in the inputs: the private key that signs each kind of token,
+// and the public keys that are published while a key rotates (design section 12).
+type keyFiles struct {
+	internal, workload                   string
+	publishedInternal, publishedWorkload []string
 }
 
 // The paths of the inputs, relative to the directory.
@@ -156,15 +235,41 @@ const (
 	workloadSigningKey  = "secrets/workload-signing-key.pem"
 	databasePassword    = "secrets/database-password"
 	keycloakSecret      = "secrets/keycloak-client-secret"
+	keycloakAdminSecret = "secrets/keycloak-admin-client-secret"
 	identityCertificate = "tls/identity.crt"
 	identityKey         = "tls/identity.key"
 	trustStore          = "tls/ca.crt"
+	accessFiles         = "access"
 )
+
+// The access files of the scenarios' set, as the deployment renders them from the shared contracts
+// (Identity ADR 0009). Identity's own is the one of the contracts. Projects stands for a registered
+// domain service, with an operation of its own besides the shared one.
+const (
+	identityAccess = `protected_writes: false
+operations:
+  lookUpPrincipals: [notifications, organization-access]
+`
+	projectsAccess = `protected_writes: true
+operations:
+  installMinimumAuthorityVersion: [identity, organization-access]
+  readProject: [sites, organization-access]
+`
+)
+
+// deployables are the deployables of the scenarios that request workload tokens with a secret.
+var deployables = []string{"notifications", "organization-access", "sites"}
 
 // newInputs writes a complete set of inputs for an instance whose database is at databaseURL.
 func newInputs(t *testing.T, databaseURL string) *inputs {
 	t.Helper()
-	in := &inputs{dir: t.TempDir()}
+	in := &inputs{dir: t.TempDir(), databaseURL: databaseURL, revision: revision, secrets: map[string][]string{},
+		keys: keyFiles{internal: internalSigningKey, workload: workloadSigningKey}}
+	for _, slug := range deployables {
+		in.secrets[slug] = []string{rand.Text()}
+	}
+	in.write(t, accessFiles+"/identity.yaml", []byte(identityAccess))
+	in.write(t, accessFiles+"/projects.yaml", []byte(projectsAccess))
 	certificate, key, _ := ca.Issue(t, identityName)
 	in.write(t, identityCertificate, certificate)
 	in.write(t, identityKey, key)
@@ -172,8 +277,43 @@ func newInputs(t *testing.T, databaseURL string) *inputs {
 	in.write(t, databasePassword, []byte(password+"\n"))
 	in.write(t, internalSigningKey, fixture.SigningKey(t))
 	in.write(t, workloadSigningKey, fixture.SigningKey(t))
-	// A scenario that signs in replaces the secret with the one that the realm gives the client identity.
+	// A scenario that signs in replaces the secrets with those that the realm gives the clients
+	// identity and identity-admin.
 	in.write(t, keycloakSecret, []byte(rand.Text()))
+	in.write(t, keycloakAdminSecret, []byte(rand.Text()))
+	in.writeConfig(t)
+	return in
+}
+
+// writeConfig writes the configuration of the inputs, with the digests of the deployables' secrets and
+// the signing keys.
+func (in *inputs) writeConfig(t *testing.T) {
+	t.Helper()
+	var published strings.Builder
+	if len(in.keys.publishedInternal)+len(in.keys.publishedWorkload) > 0 {
+		published.WriteString("  published:\n")
+		for _, kind := range []struct {
+			name  string
+			files []string
+		}{{"internal", in.keys.publishedInternal}, {"workload", in.keys.publishedWorkload}} {
+			paths := make([]string, len(kind.files))
+			for n, file := range kind.files {
+				paths[n] = fmt.Sprintf("%q", inputsDir+"/"+file)
+			}
+			fmt.Fprintf(&published, "    %s: [%s]\n", kind.name, strings.Join(paths, ", "))
+		}
+	}
+	var digests strings.Builder
+	for _, slug := range slices.Sorted(maps.Keys(in.secrets)) {
+		fmt.Fprintf(&digests, "  %s: [", slug)
+		for n, secret := range in.secrets[slug] {
+			if n > 0 {
+				digests.WriteString(", ")
+			}
+			fmt.Fprintf(&digests, "%q", digest(secret))
+		}
+		digests.WriteString("]\n")
+	}
 	in.write(t, configFile, []byte(fmt.Sprintf(`revision: %s
 listen: ":8443"
 tls:
@@ -186,17 +326,29 @@ database:
 signing_keys:
   internal: %[2]s/%[8]s
   workload: %[2]s/%[9]s
-application_origin: %[10]s
+%[21]sapplication_origin: %[10]s
 keycloak:
   public_url: https://%[11]s
   internal_url: https://%[12]s:8443
   realm: %[13]s
   client_id: %[14]s
   client_secret_file: %[2]s/%[15]s
-`, revision, inputsDir, identityCertificate, identityKey, trustStore, databaseURL, databasePassword,
-		internalSigningKey, workloadSigningKey, applicationOrigin, authenticationHostname, keycloakName, realmName,
-		identityClientID, keycloakSecret)))
-	return in
+  admin_client_id: %[16]s
+  admin_client_secret_file: %[2]s/%[17]s
+kafka:
+  brokers: ["%[18]s:9092"]
+access_files: %[2]s/%[19]s
+secret_digests:
+%[20]s`, in.revision, inputsDir, identityCertificate, identityKey, trustStore, in.databaseURL, databasePassword,
+		in.keys.internal, in.keys.workload, applicationOrigin, authenticationHostname, keycloakName, realmName,
+		identityClientID, keycloakSecret, adminClientID, keycloakAdminSecret, kafkaName, accessFiles, digests.String(), published.String())))
+}
+
+// digest is the digest of a deployable's secret that Identity's configuration holds: SHA-256 in
+// lowercase hex (design section 06).
+func digest(secret string) string {
+	sum := sha256.Sum256([]byte(secret))
+	return hex.EncodeToString(sum[:])
 }
 
 // write writes one input file, readable for the user that Identity runs as, as a deployment gives it.
@@ -222,6 +374,16 @@ func (in *inputs) write(t *testing.T, name string, content []byte) {
 	}
 }
 
+// read returns the content of one input file.
+func (in *inputs) read(t *testing.T, name string) []byte {
+	t.Helper()
+	content, err := os.ReadFile(filepath.Join(in.dir, name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return content
+}
+
 // remove removes one input file.
 func (in *inputs) remove(t *testing.T, name string) {
 	t.Helper()
@@ -230,9 +392,10 @@ func (in *inputs) remove(t *testing.T, name string) {
 	}
 }
 
-// identity is one running Identity instance.
+// identity is one running Identity instance, with the inputs that it mounts.
 type identity struct {
 	container *testcontainers.DockerContainer
+	inputs    *inputs
 }
 
 // startIdentity starts an Identity instance that mounts in, and waits until it is live, which says
@@ -261,7 +424,17 @@ func startIdentity(t *testing.T, in *inputs) *identity {
 	if err != nil {
 		t.Fatalf("start Identity: %v", err)
 	}
-	return &identity{container: c.(*testcontainers.DockerContainer)}
+	return &identity{container: c.(*testcontainers.DockerContainer), inputs: in}
+}
+
+// stop stops the instance as a rolling restart does, with SIGTERM, and leaves the container to the
+// scenario's cleanup.
+func (i *identity) stop(t *testing.T) {
+	t.Helper()
+	timeout := 15 * time.Second
+	if err := i.container.Stop(context.Background(), &timeout); err != nil {
+		t.Fatalf("stop Identity: %v", err)
+	}
 }
 
 // printLogs shows the container's logs when the scenario failed.
@@ -326,6 +499,29 @@ func (i *identity) url(t *testing.T, path string) string {
 		t.Fatal(err)
 	}
 	return endpoint + path
+}
+
+// send sends one request with body, which may be nil, and without a client certificate, as a caller
+// through Edge's listeners does, and returns the answer with its body read.
+func (i *identity) send(t *testing.T, method, path string, header http.Header, body []byte) (*http.Response, []byte) {
+	t.Helper()
+	request, err := http.NewRequest(method, i.url(t, path), bytes.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, values := range header {
+		request.Header[name] = values
+	}
+	answer, err := i.client(nil).Do(request)
+	if err != nil {
+		t.Fatalf("%s %s: %v", method, path, err)
+	}
+	defer answer.Body.Close()
+	answered, err := io.ReadAll(answer.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return answer, answered
 }
 
 // do sends one request without a body, presenting certificate when it is not nil, and returns the
@@ -449,18 +645,50 @@ func forwarded() http.Header {
 	}
 }
 
-// authenticate calls the authentication endpoint as Edge does for a request on an authenticated route:
-// with Edge's certificate and the forwarded headers, and with the browser's session cookie when cookie
-// is not empty. It returns the request ID that it sent with the answer.
-func (i *identity) authenticate(t *testing.T, cookie string) (requestID string, answer *http.Response, body []byte) {
+// edgeCall is what Edge sends Identity's authentication endpoint about the request it authenticates
+// (design section 05). An empty method is GET, an empty proto https, an empty request ID a new one,
+// and a nil origin no Origin header. websocket marks a WebSocket handshake, which Edge authenticates
+// with the same call. header adds further headers.
+type edgeCall struct {
+	cookie, method, proto, requestID string
+	origin                           *string
+	websocket                        bool
+	header                           http.Header
+}
+
+// call calls the authentication endpoint as Edge does for a request on an authenticated route: with
+// Edge's certificate, the forwarded headers and the browser's session cookie when there is one. It
+// returns the request ID that it sent with the answer.
+func (i *identity) call(t *testing.T, c edgeCall) (requestID string, answer *http.Response, body []byte) {
 	t.Helper()
 	_, _, edge := ca.Issue(t, "edge")
 	header := forwarded()
-	if cookie != "" {
-		header.Set("Cookie", sessionCookie+"="+cookie)
+	header.Set("X-Forwarded-Method", cmp.Or(c.method, http.MethodGet))
+	header.Set("X-Forwarded-Proto", cmp.Or(c.proto, "https"))
+	if c.requestID != "" {
+		header.Set("X-Request-Id", c.requestID)
+	}
+	if c.websocket {
+		header.Set("X-Forwarded-Uri", "/api/collaboration/v1/documents/42/live")
+	}
+	if c.origin != nil {
+		header["Origin"] = []string{*c.origin}
+	}
+	if c.cookie != "" {
+		header.Set("Cookie", sessionCookie+"="+c.cookie)
+	}
+	for name, values := range c.header {
+		header[name] = values
 	}
 	answer, body = i.do(t, http.MethodGet, authenticationPath, header, &edge)
 	return header.Get("X-Request-Id"), answer, body
+}
+
+// authenticate calls the authentication endpoint for a GET without Origin, with the browser's session
+// cookie when cookie is not empty.
+func (i *identity) authenticate(t *testing.T, cookie string) (requestID string, answer *http.Response, body []byte) {
+	t.Helper()
+	return i.call(t, edgeCall{cookie: cookie})
 }
 
 // The cookies of a browser at Identity (design section 04).

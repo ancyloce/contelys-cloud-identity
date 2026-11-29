@@ -18,6 +18,12 @@ const (
 	invalidReturnPathTitle = "The return path is not a path of the application."
 	signInFailedTitle      = "The sign-in failed."
 	notActiveTitle         = "The principal may not use the application."
+	crossSiteTitle         = "The request does not come from the application."
+	// tokenInvalidTitle is the shared library's title of the code, which RequireInternal answers.
+	tokenInvalidTitle       = "The token is missing, expired, altered, of the wrong kind, or for another audience."
+	invalidLogoutTokenTitle = "The logout token does not verify."
+	credentialsInvalidTitle = "The slug is unknown or the secret is wrong."
+	targetNotPermittedTitle = "The caller may not call the target."
 )
 
 // idLimit is the most characters that the problem body gives requestId and correlationId.

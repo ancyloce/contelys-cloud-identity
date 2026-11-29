@@ -22,11 +22,17 @@ import (
 	"time"
 	_ "time/tzdata" // The image FROM scratch holds no time-zone data of its own.
 
+	"github.com/riverqueue/river"
+
 	"github.com/ancyloce/contelys-cloud-libs-service/config"
 	"github.com/ancyloce/contelys-cloud-libs-service/health"
+	"github.com/ancyloce/contelys-cloud-libs-service/jobqueue"
+	"github.com/ancyloce/contelys-cloud-libs-service/outbox"
 	"github.com/ancyloce/contelys-cloud-libs-service/telemetry"
+	"github.com/ancyloce/contelys-cloud-libs-service/tokens"
 
 	"github.com/ancyloce/contelys-cloud-identity/internal/application/admission"
+	"github.com/ancyloce/contelys-cloud-identity/internal/application/registration"
 	"github.com/ancyloce/contelys-cloud-identity/internal/application/signin"
 	"github.com/ancyloce/contelys-cloud-identity/internal/application/tokens"
 	"github.com/ancyloce/contelys-cloud-identity/internal/infrastructure/keycloak"
@@ -34,6 +40,7 @@ import (
 	"github.com/ancyloce/contelys-cloud-identity/internal/infrastructure/signing"
 	"github.com/ancyloce/contelys-cloud-identity/internal/interfaces/commands"
 	"github.com/ancyloce/contelys-cloud-identity/internal/interfaces/httpapi"
+	"github.com/ancyloce/contelys-cloud-identity/internal/interfaces/jobs"
 )
 
 // slug is Identity's slug, which names it in its telemetry and which its certificate carries.
@@ -63,6 +70,14 @@ type settings struct {
 		// Ed25519 key in PKCS #8 PEM (ADR 0052).
 		Internal string `yaml:"internal"`
 		Workload string `yaml:"workload"`
+		// Published names the public keys of each kind, each an Ed25519 key in PKIX PEM, that the
+		// key set publishes beside the signing keys while a key rotates: the new key before it
+		// signs, and then the old key until the tokens that it signed have expired (design section
+		// 12).
+		Published struct {
+			Internal []string `yaml:"internal"`
+			Workload []string `yaml:"workload"`
+		} `yaml:"published"`
 	} `yaml:"signing_keys"`
 	// ApplicationOrigin is the origin of the authoring app, such as https://app.example.test, whose
 	// paths a sign-in returns to and whose callback Keycloak redirects to.
@@ -79,6 +94,10 @@ type settings struct {
 		// holds its secret.
 		ClientID         string `yaml:"client_id"`
 		ClientSecretFile string `yaml:"client_secret_file"`
+		// AdminClientID is the client whose service account calls the Admin API, and
+		// AdminClientSecretFile holds its secret (design section 09).
+		AdminClientID         string `yaml:"admin_client_id"`
+		AdminClientSecretFile string `yaml:"admin_client_secret_file"`
 	} `yaml:"keycloak"`
 }
 
@@ -254,18 +273,77 @@ func serve(ctx context.Context, args []string, out io.Writer) int {
 		Realm:            values.Keycloak.Realm,
 		ClientID:         values.Keycloak.ClientID,
 		ClientSecretFile: values.Keycloak.ClientSecretFile,
-		RedirectURL:      strings.TrimSuffix(values.ApplicationOrigin, "/") + callbackPath,
-		// Identity trusts only the installation's certificate authority (ADR 0039).
-		Client: &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: authority}}, Timeout: keycloakTimeout},
+		RedirectURL:      applicationOrigin + callbackPath,
+		Client:           keycloakClient,
+	})
+	admin := keycloak.NewAdmin(keycloak.AdminSettings{
+		InternalURL:      values.Keycloak.InternalURL,
+		Realm:            values.Keycloak.Realm,
+		ClientID:         values.Keycloak.AdminClientID,
+		ClientSecretFile: values.Keycloak.AdminClientSecretFile,
+		Client:           keycloakClient,
+	})
+
+	// River's client inserts the jobs in the use cases' transactions, and works them once the
+	// migrations are applied. Its workers call the use cases, which are built with it, so they join
+	// its bundle before it starts.
+	workers := river.NewWorkers()
+	jobsClient, err := jobqueue.New(database.Pool(), jobqueue.Options{
+		Workers: workers,
+		Queues:  map[string]jobqueue.Queue{river.QueueDefault: {Concurrency: jobConcurrency}},
+		Periodic: []jobqueue.Periodic{
+			{Every: sessionExpiryEvery, Args: signin.SessionExpiry{}},
+			{Every: registrationExpiryEvery, Args: registration.Expiry{}},
+		},
+		Logger: logger,
+	})
+	if err != nil {
+		logger.Error("the jobs could not be set up", "error", err)
+		return 1
+	}
+	relay, err := outbox.NewRelay(database.Pool(), outbox.RelayOptions{Source: slug, Brokers: values.Kafka.Brokers, Every: relayEvery})
+	if err != nil {
+		logger.Error("the relay could not be set up", "error", err)
+		return 1
+	}
+	signIn := signin.Service{
+		Attempts: database.Attempts(), Keycloak: authorizationServer, Admin: admin, Store: database.SignIn(jobsClient), Now: time.Now,
+	}
+	registering := registration.Service{Store: database.Registration(jobsClient), Accounts: admin, Now: time.Now}
+	jobs.Register(workers, jobs.UseCases{SignIn: signIn, Registration: registering})
+	started := make(chan struct{})
+	go func() {
+		if !migrate(ctx, database, logger) {
+			return
+		}
+		if err := jobsClient.Start(ctx); err != nil {
+			logger.Error("the jobs could not start", "error", err)
+			return
+		}
+		close(started)
+		relay.Run(ctx)
+	}()
+
+	// Identity verifies the internal tokens of its own authenticated routes as every recipient does,
+	// with the shared library, against its own key set, which it reads from its own listener.
+	own, err := localAddress(values.Listen)
+	if err != nil {
+		logger.Error("the listen address was refused", "error", err)
+		return 1
+	}
+	verifier := tokens.New(tokens.Options{
+		KeySet:     "https://" + own + "/internal/v1/keys",
+		Client:     &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: authority, ServerName: slug}}, Timeout: keycloakTimeout},
+		Deployable: slug,
 	})
 
 	router := httpapi.New(func() (string, string) {
 		snapshot := store.Current()
 		return snapshot.Revision, snapshot.Digest
 	}, httpapi.UseCases{
-		SignIn: signin.Service{
-			Attempts: database.Attempts(), Keycloak: authorizationServer, Principals: database.Principals(),
-			Sessions: database.Sessions(), Now: time.Now,
+		SignIn: signIn,
+		Admission: admission.Service{
+			Sessions: database.Sessions(), Tokens: keys, ApplicationOrigin: applicationOrigin, Now: time.Now,
 		},
 		Admission: admission.Service{Sessions: database.Sessions(), Tokens: keys, Now: time.Now},
 		KeySet:    tokens.KeySet{Signer: keys},
@@ -274,6 +352,7 @@ func serve(ctx context.Context, args []string, out io.Writer) int {
 		// Readiness says that Identity can decide admission (design section 12).
 		health.Check{Name: "database", Required: true, Run: database.Check},
 		health.Check{Name: "signing-keys", Required: true, Run: keys.Check},
+		health.Check{Name: "relay", Required: false, Run: relay.Check},
 	)
 	server := &http.Server{
 		Addr:              values.Listen,
@@ -298,6 +377,14 @@ func serve(ctx context.Context, args []string, out io.Writer) int {
 		logger.Error("the server did not stop in time", "error", err)
 		return 1
 	}
+	select {
+	case <-started:
+		// A job that does not finish in time is rescued by another instance (jobqueue.Options).
+		if err := jobsClient.Stop(stopping); err != nil {
+			logger.Warn("the jobs did not stop in time", "error", err)
+		}
+	default:
+	}
 	return 0
 }
 
@@ -311,20 +398,31 @@ const keycloakTimeout = 5 * time.Second
 // migrationRetry is how long an instance waits before it tries its migrations again.
 const migrationRetry = 2 * time.Second
 
+// The jobs: how many one instance works at once, and how often the periodic ones run. Sessions past
+// their limits end within a minute, which Collaboration's connections wait for. Registration requests
+// count for an hour and unverified accounts live seven days, so an hourly expiry is soon enough.
+const (
+	jobConcurrency          = 10
+	sessionExpiryEvery      = time.Minute
+	registrationExpiryEvery = time.Hour
+	// relayEvery is how long the relay waits before it looks for events again.
+	relayEvery = time.Second
+)
+
 // migrate applies the migrations at the start of every instance, before its database check can pass,
 // and tries again until they are applied, so that an instance started before its database becomes
-// ready once the database answers.
-func migrate(ctx context.Context, database *postgres.Database, logger *slog.Logger) {
+// ready once the database answers. It reports false when ctx ended first.
+func migrate(ctx context.Context, database *postgres.Database, logger *slog.Logger) bool {
 	for {
 		err := database.Migrate(ctx)
 		if err == nil {
 			logger.Info("the migrations are applied")
-			return
+			return true
 		}
 		logger.Warn("the migrations could not be applied, and are tried again", "error", err)
 		select {
 		case <-ctx.Done():
-			return
+			return false
 		case <-time.After(migrationRetry):
 		}
 	}
