@@ -37,7 +37,8 @@ func Register(workers *river.Workers, useCases UseCases, logger *slog.Logger) {
 	river.AddWorker(workers, &keycloakComparison{revocation: useCases.Revocation, logger: logger})
 }
 
-// commandTimeout bounds a job that sends commands to Keycloak.
+// commandTimeout bounds a job that calls out: one that sends commands to Keycloak, or that installs a
+// minimum in a registered domain service.
 const commandTimeout = 30 * time.Second
 
 type deleteLoginSession struct {
@@ -168,7 +169,7 @@ func (w *operationWatch) Work(ctx context.Context, _ *river.Job[revocation.Watch
 	for _, o := range overdue {
 		pending := make([]string, 0, len(o.Pending))
 		for _, step := range o.Pending {
-			pending = append(pending, string(step.Kind)+":"+step.Target)
+			pending = append(pending, step.String())
 		}
 		w.logger.WarnContext(ctx, "an operation is in progress beyond its threshold",
 			"operation", o.Operation.ID, "kind", string(o.Operation.Kind), "age", o.Age.Round(time.Second).String(),

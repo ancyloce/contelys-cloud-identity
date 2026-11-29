@@ -20,7 +20,6 @@ import (
 	"github.com/ancyloce/contelys-cloud-identity/internal/application/registration"
 	"github.com/ancyloce/contelys-cloud-identity/internal/application/signin"
 	"github.com/ancyloce/contelys-cloud-identity/internal/application/tokens"
-	model "github.com/ancyloce/contelys-cloud-identity/internal/domain/principals"
 	"github.com/ancyloce/contelys-cloud-identity/internal/domain/registrations"
 	"github.com/ancyloce/contelys-cloud-identity/internal/domain/sessions"
 	"github.com/ancyloce/contelys-cloud-identity/internal/interfaces/httpapi/gen"
@@ -349,7 +348,7 @@ func (o operations) LookUpPrincipals(w http.ResponseWriter, r *http.Request) {
 		found := gen.FoundPrincipal{Id: principal.ID, State: gen.PrincipalState(principal.State)}
 		// An erased principal has no name and no address any more, and one that the reading at start
 		// recorded after a restore never had them at Identity (design section 08).
-		if principal.State != model.Erased && principal.Address != "" {
+		if principal.Described() {
 			address := openapi_types.Email(principal.Address)
 			found.Name, found.Address = &principal.Name, &address
 		}
