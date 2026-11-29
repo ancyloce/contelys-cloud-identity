@@ -35,7 +35,7 @@ import (
 	"github.com/ancyloce/contelys-cloud-identity/internal/application/principals"
 	"github.com/ancyloce/contelys-cloud-identity/internal/application/registration"
 	"github.com/ancyloce/contelys-cloud-identity/internal/application/signin"
-	keysets "github.com/ancyloce/contelys-cloud-identity/internal/application/tokens"
+	issuing "github.com/ancyloce/contelys-cloud-identity/internal/application/tokens"
 	"github.com/ancyloce/contelys-cloud-identity/internal/infrastructure/keycloak"
 	"github.com/ancyloce/contelys-cloud-identity/internal/infrastructure/postgres"
 	"github.com/ancyloce/contelys-cloud-identity/internal/infrastructure/signing"
@@ -71,6 +71,14 @@ type settings struct {
 		// Ed25519 key in PKCS #8 PEM (ADR 0052).
 		Internal string `yaml:"internal"`
 		Workload string `yaml:"workload"`
+		// Published names the public keys of each kind, each an Ed25519 key in PKIX PEM, that the
+		// key set publishes beside the signing keys while a key rotates: the new key before it
+		// signs, and then the old key until the tokens that it signed have expired (design section
+		// 12).
+		Published struct {
+			Internal []string `yaml:"internal"`
+			Workload []string `yaml:"workload"`
+		} `yaml:"published"`
 	} `yaml:"signing_keys"`
 	// ApplicationOrigin is the origin of the authoring app, such as https://app.example.test, whose
 	// paths a sign-in returns to and whose callback Keycloak redirects to.
@@ -97,6 +105,15 @@ type settings struct {
 		// events (design section 08).
 		Brokers []string `yaml:"brokers"`
 	} `yaml:"kafka"`
+	// AccessFiles is the directory of the access files of the installed set, one access/<target
+	// slug>.yaml of the shared contracts for each target, which the deployment renders (Identity ADR
+	// 0009). Identity reads them at its start.
+	AccessFiles string `yaml:"access_files"`
+	// SecretDigests holds, by the slug of each deployable that requests workload tokens, the digests
+	// of its secret: SHA-256 of the secret as the deployable presents it, without the final line
+	// break of its file, in lowercase hex. A deployable has one digest, or two while its secret
+	// rotates (design section 06).
+	SecretDigests map[string][]issuing.Digest `yaml:"secret_digests"`
 }
 
 func validate(s settings) error {
@@ -117,6 +134,7 @@ func validate(s settings) error {
 		{"keycloak.client_secret_file", s.Keycloak.ClientSecretFile},
 		{"keycloak.admin_client_id", s.Keycloak.AdminClientID},
 		{"keycloak.admin_client_secret_file", s.Keycloak.AdminClientSecretFile},
+		{"access_files", s.AccessFiles},
 	} {
 		if setting.value == "" {
 			return fmt.Errorf("%s is required", setting.name)
@@ -124,6 +142,22 @@ func validate(s settings) error {
 	}
 	if len(s.Kafka.Brokers) == 0 || slices.Contains(s.Kafka.Brokers, "") {
 		return errors.New("kafka.brokers is required, and names no empty address")
+	}
+	if slices.Contains(s.SigningKeys.Published.Internal, "") || slices.Contains(s.SigningKeys.Published.Workload, "") {
+		return errors.New("signing_keys.published names no empty path")
+	}
+	for deployable, digests := range s.SecretDigests {
+		if !issuing.IsSlug(deployable) {
+			return fmt.Errorf("secret_digests: %q is not a deployable's slug", deployable)
+		}
+		if len(digests) == 0 || len(digests) > issuing.MaxDigests {
+			return fmt.Errorf("secret_digests.%s: one or two digests are required", deployable)
+		}
+		for n, digest := range digests {
+			if slices.Contains(digests[:n], digest) {
+				return fmt.Errorf("secret_digests.%s: a digest is listed twice", deployable)
+			}
+		}
 	}
 	return nil
 }
@@ -268,7 +302,16 @@ func serve(ctx context.Context, args []string, out io.Writer) int {
 		return 1
 	}
 	defer database.Close()
-	keys := signing.NewKeys(values.SigningKeys.Internal, values.SigningKeys.Workload)
+	keys := signing.NewKeys(signing.Files{
+		Internal: signing.KeyFiles{Signing: values.SigningKeys.Internal, Published: values.SigningKeys.Published.Internal},
+		Workload: signing.KeyFiles{Signing: values.SigningKeys.Workload, Published: values.SigningKeys.Published.Workload},
+	})
+	permits, err := readAccess(values.AccessFiles)
+	if err != nil {
+		logger.Error("the access files were refused", "error", err)
+		return 1
+	}
+	workloads := issuing.Workloads{Signer: keys, Secrets: values.SecretDigests, Permits: permits, Now: time.Now}
 	// A browser's Origin never ends with a slash.
 	applicationOrigin := strings.TrimSuffix(values.ApplicationOrigin, "/")
 	// Identity trusts only the installation's certificate authority (ADR 0039).
@@ -353,7 +396,8 @@ func serve(ctx context.Context, args []string, out io.Writer) int {
 		},
 		Registration: registering,
 		Principals:   principals.Service{Store: database.Principals()},
-		KeySet:       keysets.KeySet{Signer: keys},
+		KeySet:       issuing.KeySet{Signer: keys},
+		Workloads:    workloads,
 		Logger:       logger,
 	}, verifier,
 		// Readiness says that Identity can decide admission (design section 12). Whether the relay
