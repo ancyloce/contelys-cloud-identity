@@ -31,11 +31,14 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/moby/moby/api/types/container"
 	"github.com/testcontainers/testcontainers-go"
 	"github.com/testcontainers/testcontainers-go/modules/postgres"
 	"github.com/testcontainers/testcontainers-go/network"
 	"github.com/testcontainers/testcontainers-go/wait"
+
+	"github.com/ancyloce/contelys-cloud-libs-service/outbox"
 
 	"github.com/ancyloce/contelys-cloud-identity/test/fixture"
 )
@@ -58,6 +61,9 @@ const (
 	revision = "0123456789abcdef0123456789abcdef01234567"
 	// authenticationHostname is Keycloak's public hostname in the scenarios (design section 09).
 	authenticationHostname = "auth.example.test"
+	// edgeName is the name that Edge's certificate carries (ADR 0039), which the stand-in for Edge's
+	// internal listener presents too.
+	edgeName = "edge"
 )
 
 // The environment that one run shares.
@@ -70,6 +76,9 @@ var (
 	password = rand.Text()
 	// databases counts the databases that scenarios created, to name the next one.
 	databases atomic.Int64
+	// registered is the run's registered domain service, which every instance reaches as Edge's
+	// internal listener.
+	registered *registeredService
 )
 
 func TestMain(m *testing.M) {
@@ -95,6 +104,10 @@ func runWith(m *testing.M) (int, error) {
 		return 0, err
 	}
 	defer func() { _ = testcontainers.TerminateContainer(sharedPostgres.container) }()
+	if registered, err = startRegistered(ctx); err != nil {
+		return 0, fmt.Errorf("the registered domain service: %w", err)
+	}
+	defer registered.close()
 	err = startKafka(ctx)
 	defer func() { _ = testcontainers.TerminateContainer(kafkaContainer) }()
 	if err != nil {
@@ -160,6 +173,20 @@ func (d *postgresServer) connect(ctx context.Context, name string) (*pgx.Conn, e
 	return pgx.ConnectConfig(ctx, config)
 }
 
+// pool connects this process to the database name as the role identity, which owns it.
+func (d *postgresServer) pool(ctx context.Context, name string) (*pgxpool.Pool, error) {
+	address, err := d.container.ConnectionString(ctx, "sslmode=disable")
+	if err != nil {
+		return nil, err
+	}
+	config, err := pgxpool.ParseConfig(address)
+	if err != nil {
+		return nil, err
+	}
+	config.ConnConfig.User, config.ConnConfig.Password, config.ConnConfig.Database = "identity", password, name
+	return pgxpool.NewWithConfig(ctx, config)
+}
+
 // create creates an empty database that the role identity owns, and returns the address at which
 // Identity reaches it, without a password.
 func (d *postgresServer) create(t *testing.T) string {
@@ -173,14 +200,49 @@ type scenarioDatabase struct {
 	name, url string
 }
 
-// database creates an empty database that the role identity owns.
+// database creates a database that the role identity owns, in which nothing has been restored: the
+// positions of its outbox are at the end of the run's topic of the principal family, which the events
+// of earlier scenarios fill (seedPositions).
 func (d *postgresServer) database(t *testing.T) *scenarioDatabase {
 	t.Helper()
 	name := fmt.Sprintf("identity_%d", databases.Add(1))
 	if err := d.exec(context.Background(), "CREATE DATABASE "+name+" OWNER identity"); err != nil {
 		t.Fatal(err)
 	}
+	if err := d.seedPositions(context.Background(), name); err != nil {
+		t.Fatalf("the positions of the database %s: %v", name, err)
+	}
 	return &scenarioDatabase{server: d, name: name, url: fmt.Sprintf("postgres://identity@%s:5432/%s?sslmode=disable", d.alias, name)}
+}
+
+// seedPositions creates the outbox's tables in the database name, as the role identity, with the
+// shared service library's own migrations, and records the end of each partition of the run's topic as
+// the last position published. Without that, an instance on a new database would read the topic from
+// its start, as after a restore to a point before its first event (Identity ADR 0008), and find the
+// events of every earlier scenario of the run. An installation's topic holds only its own events.
+func (d *postgresServer) seedPositions(ctx context.Context, name string) error {
+	pool, err := d.pool(ctx, name)
+	if err != nil {
+		return err
+	}
+	defer pool.Close()
+	if err := outbox.Migrate(ctx, pool); err != nil {
+		return err
+	}
+	ends, err := topicEnds(ctx)
+	if err != nil {
+		return err
+	}
+	for partition, end := range ends {
+		if end == 0 {
+			continue
+		}
+		if _, err := pool.Exec(ctx, "INSERT INTO outbox_positions (topic, partition, last_offset) VALUES ($1, $2, $3)",
+			principalTopic, partition, end-1); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // advance moves time forward by elapsed for every session in the database, as if that long had passed
@@ -337,11 +399,14 @@ keycloak:
   admin_client_secret_file: %[2]s/%[17]s
 kafka:
   brokers: ["%[18]s:9092"]
+edge:
+  internal_url: %[22]s
 access_files: %[2]s/%[19]s
 secret_digests:
 %[20]s`, in.revision, inputsDir, identityCertificate, identityKey, trustStore, in.databaseURL, databasePassword,
 		in.keys.internal, in.keys.workload, applicationOrigin, authenticationHostname, keycloakName, realmName,
-		identityClientID, keycloakSecret, adminClientID, keycloakAdminSecret, kafkaName, accessFiles, digests.String(), published.String())))
+		identityClientID, keycloakSecret, adminClientID, keycloakAdminSecret, kafkaName, accessFiles, digests.String(), published.String(),
+		registered.address())))
 }
 
 // digest is the digest of a deployable's secret that Identity's configuration holds: SHA-256 in
@@ -410,6 +475,8 @@ func startIdentity(t *testing.T, in *inputs) *identity {
 			NetworkAliases: map[string][]string{dockerNetwork.Name: {identityName}},
 			HostConfigModifier: func(hc *container.HostConfig) {
 				hc.Binds = append(hc.Binds, in.dir+":"+inputsDir+":ro")
+				// The instance reaches the run's registered domain service in this process.
+				hc.ExtraHosts = append(hc.ExtraHosts, hostGateway+":host-gateway")
 			},
 			WaitingFor: wait.ForHTTP("/livez").WithPort(listener).
 				WithTLS(true, trust(identityName)).

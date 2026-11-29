@@ -26,7 +26,8 @@ func TestAnInstanceWithoutItsDatabaseIsNotReady(t *testing.T) {
 	const alias = "postgres-of-its-own"
 	instance := startIdentity(t, newInputs(t, "postgres://identity@"+alias+":5432/identity_late?sslmode=disable"))
 
-	instance.becomesNotReady(t, "before the database exists", "database")
+	// Without its database it cannot read its own topic either, which it does after its migrations.
+	instance.becomesNotReady(t, "before the database exists", "database", "own-topic")
 
 	ctx := context.Background()
 	own, err := startPostgres(ctx, alias)
@@ -35,6 +36,9 @@ func TestAnInstanceWithoutItsDatabaseIsNotReady(t *testing.T) {
 	}
 	testcontainers.CleanupContainer(t, own.container)
 	if err := own.exec(ctx, "CREATE DATABASE identity_late OWNER identity"); err != nil {
+		t.Fatal(err)
+	}
+	if err := own.seedPositions(ctx, "identity_late"); err != nil {
 		t.Fatal(err)
 	}
 	instance.becomesReady(t, "once the database answers")

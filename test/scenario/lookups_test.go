@@ -38,8 +38,9 @@ func TestALookupAnswersEachIdentifierOnce(t *testing.T) {
 	database := sharedPostgres.database(t)
 	instance := startSignedInIdentity(t, k, database.url)
 	active, disabled, erased := instance.signIn(t, k), instance.signIn(t, k), instance.signIn(t, k)
-	// No operator command is built yet (tickets T17 and T18), so the database stands in for a disable and
-	// an erasure, as advance stands in for the clock.
+	// The database stands in for a disable and an erasure, as advance stands in for the clock, so that the
+	// lookup's scenario needs no registered domain service; the operator commands have scenarios of their
+	// own.
 	database.exec(t, "UPDATE principal SET state = 'disabled' WHERE id = $1", disabled.principal)
 	database.exec(t, "UPDATE principal SET state = 'erased', name = NULL, address = NULL WHERE id = $1", erased.principal)
 	unknown := "unknown-" + rand.Text()

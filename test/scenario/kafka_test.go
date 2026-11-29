@@ -28,8 +28,10 @@ const (
 	kafkaImage = "apache/kafka:4.4.0@sha256:833b867a9585a141da455dc2b57431c65cbccb27f11c91f694444cca9f777e0f"
 	// kafkaName is Kafka's alias on the run's network, where Identity reaches it at port 9092.
 	kafkaName = "kafka"
-	// principalTopic is the topic of the principal family (design section 08).
-	principalTopic = "identity.principal"
+	// principalTopic is the topic of the principal family (design section 08), and principalPartitions
+	// the number of its partitions in the run.
+	principalTopic      = "identity.principal"
+	principalPartitions = 3
 	// kafkaAdvertised is where the broker reads the listeners that it advertises, which the run writes
 	// once it knows the port that Docker mapped for this process.
 	kafkaAdvertised = "/tmp/advertised-listeners"
@@ -103,7 +105,7 @@ func createPrincipalTopic(ctx context.Context) error {
 	defer client.Close()
 	request := kmsg.NewPtrCreateTopicsRequest()
 	topic := kmsg.NewCreateTopicsRequestTopic()
-	topic.Topic, topic.NumPartitions, topic.ReplicationFactor = principalTopic, 3, 1
+	topic.Topic, topic.NumPartitions, topic.ReplicationFactor = principalTopic, principalPartitions, 1
 	retention := kmsg.NewCreateTopicsRequestTopicConfig()
 	retention.Name, retention.Value = "retention.ms", kmsg.StringPtr(strconv.FormatInt((15*24*time.Hour).Milliseconds(), 10))
 	topic.Configs = append(topic.Configs, retention)
@@ -218,4 +220,38 @@ func ofType(events []published, kind string) []published {
 		}
 	}
 	return matching
+}
+
+// topicEnds returns, for each partition of the topic of the principal family, the offset after its last
+// record.
+func topicEnds(ctx context.Context) (map[int32]int64, error) {
+	client, err := kgo.NewClient(kgo.SeedBrokers(kafkaBrokers))
+	if err != nil {
+		return nil, err
+	}
+	defer client.Close()
+	request := kmsg.NewPtrListOffsetsRequest()
+	request.ReplicaID = -1
+	topic := kmsg.NewListOffsetsRequestTopic()
+	topic.Topic = principalTopic
+	for partition := range int32(principalPartitions) {
+		p := kmsg.NewListOffsetsRequestTopicPartition()
+		p.Partition, p.Timestamp = partition, -1
+		topic.Partitions = append(topic.Partitions, p)
+	}
+	request.Topics = append(request.Topics, topic)
+	response, err := request.RequestWith(ctx, client)
+	if err != nil {
+		return nil, err
+	}
+	ends := map[int32]int64{}
+	for _, t := range response.Topics {
+		for _, p := range t.Partitions {
+			if p.ErrorCode != 0 {
+				return nil, fmt.Errorf("the end of partition %d: error code %d", p.Partition, p.ErrorCode)
+			}
+			ends[p.Partition] = p.Offset
+		}
+	}
+	return ends, nil
 }
