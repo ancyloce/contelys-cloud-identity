@@ -18,51 +18,64 @@ import (
 // operationID is the form of an operationId in an access file.
 var operationID = regexp.MustCompile(`^[a-z][A-Za-z0-9]{0,127}$`)
 
+// access is what the access files of the installed set say: the operations that each pair of caller
+// and target may call, and the registered domain services, those that hold protected writes and must
+// acknowledge every minimum authority version (ADR 0050), by their slugs, sorted.
+type access struct {
+	permits    issuing.Permits
+	registered []string
+}
+
 // readAccess reads the access files in dir, which the deployment renders from the shared contracts of
-// the installed set, one file access/<target slug>.yaml for each target (Identity ADR 0009), and returns
-// the operations that each pair of caller and target may call. The contracts' lint checks the files
-// against their JSON Schema; this refuses a file whose form Identity could misread.
-func readAccess(dir string) (issuing.Permits, error) {
+// the installed set, one file access/<target slug>.yaml for each target (Identity ADR 0009). The
+// contracts' lint checks the files against their JSON Schema; this refuses a file whose form Identity
+// could misread.
+func readAccess(dir string) (access, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return nil, fmt.Errorf("the access files: %w", err)
+		return access{}, fmt.Errorf("the access files: %w", err)
 	}
-	permits := issuing.Permits{}
-	read := 0
+	read := access{permits: issuing.Permits{}}
+	files := 0
 	for _, entry := range entries {
 		target, isFile := strings.CutSuffix(entry.Name(), ".yaml")
 		if !isFile || entry.IsDir() {
 			continue
 		}
 		if !issuing.IsSlug(target) {
-			return nil, fmt.Errorf("the access file %s does not name a deployable's slug", entry.Name())
+			return access{}, fmt.Errorf("the access file %s does not name a deployable's slug", entry.Name())
 		}
-		operations, err := readAccessFile(filepath.Join(dir, entry.Name()))
+		protectedWrites, operations, err := readAccessFile(filepath.Join(dir, entry.Name()))
 		if err != nil {
-			return nil, fmt.Errorf("the access file %s: %w", entry.Name(), err)
+			return access{}, fmt.Errorf("the access file %s: %w", entry.Name(), err)
 		}
 		for operation, callers := range operations {
 			for _, caller := range callers {
 				pair := issuing.Pair{Caller: caller, Target: target}
-				permits[pair] = append(permits[pair], operation)
+				read.permits[pair] = append(read.permits[pair], operation)
 			}
 		}
-		read++
+		if protectedWrites {
+			read.registered = append(read.registered, target)
+		}
+		files++
 	}
-	if read == 0 {
-		return nil, fmt.Errorf("the access files: %s holds none", dir)
+	if files == 0 {
+		return access{}, fmt.Errorf("the access files: %s holds none", dir)
 	}
-	for pair := range permits {
-		slices.Sort(permits[pair])
+	for pair := range read.permits {
+		slices.Sort(read.permits[pair])
 	}
-	return permits, nil
+	slices.Sort(read.registered)
+	return read, nil
 }
 
-// readAccessFile reads one access file and returns its callers by operation.
-func readAccessFile(path string) (map[string][]string, error) {
+// readAccessFile reads one access file and returns whether it sets protected_writes and its callers by
+// operation.
+func readAccessFile(path string) (bool, map[string][]string, error) {
 	content, err := os.ReadFile(path)
 	if err != nil {
-		return nil, err
+		return false, nil, err
 	}
 	var file struct {
 		ProtectedWrites *bool               `yaml:"protected_writes"`
@@ -71,23 +84,23 @@ func readAccessFile(path string) (map[string][]string, error) {
 	decoder := yaml.NewDecoder(bytes.NewReader(content))
 	decoder.KnownFields(true)
 	if err := decoder.Decode(&file); err != nil {
-		return nil, err
+		return false, nil, err
 	}
 	if file.ProtectedWrites == nil || file.Operations == nil {
-		return nil, errors.New("protected_writes and operations are required")
+		return false, nil, errors.New("protected_writes and operations are required")
 	}
 	for operation, callers := range file.Operations {
 		if !operationID.MatchString(operation) {
-			return nil, fmt.Errorf("%q is not an operationId", operation)
+			return false, nil, fmt.Errorf("%q is not an operationId", operation)
 		}
 		if len(callers) == 0 {
-			return nil, fmt.Errorf("%s lists no caller", operation)
+			return false, nil, fmt.Errorf("%s lists no caller", operation)
 		}
 		for n, caller := range callers {
 			if !issuing.IsSlug(caller) || slices.Contains(callers[:n], caller) {
-				return nil, fmt.Errorf("%s lists %q, which is not a slug or is listed twice", operation, caller)
+				return false, nil, fmt.Errorf("%s lists %q, which is not a slug or is listed twice", operation, caller)
 			}
 		}
 	}
-	return file.Operations, nil
+	return *file.ProtectedWrites, file.Operations, nil
 }
