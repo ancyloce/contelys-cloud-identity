@@ -23,6 +23,7 @@ const authenticationPath = "/internal/v1/authentication"
 // and 12, ADR 0039).
 func TestOnlyTheAuthenticationEndpointRequiresEdgesCertificate(t *testing.T) {
 	instance := startIdentity(t, newInputs(t, sharedPostgres.create(t)))
+	instance.becomesReady(t, "before the calls")
 	_, _, edge := ca.Issue(t, "edge")
 	_, _, notifications := ca.Issue(t, "notifications")
 

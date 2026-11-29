@@ -10,6 +10,8 @@
 package scenario
 
 import (
+	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/tls"
@@ -90,6 +92,16 @@ func runWith(m *testing.M) (int, error) {
 		return 0, err
 	}
 	defer func() { _ = testcontainers.TerminateContainer(sharedPostgres.container) }()
+	err = startKafka(ctx)
+	defer func() { _ = testcontainers.TerminateContainer(kafkaContainer) }()
+	if err != nil {
+		return 0, fmt.Errorf("Kafka: %w", err)
+	}
+	err = startMailpit(ctx)
+	defer func() { _ = testcontainers.TerminateContainer(mailpit) }()
+	if err != nil {
+		return 0, fmt.Errorf("Mailpit: %w", err)
+	}
 	code := m.Run()
 	stopKeycloak()
 	return code, nil
@@ -119,11 +131,7 @@ func startPostgres(ctx context.Context, alias string) (*postgresServer, error) {
 }
 
 func (d *postgresServer) exec(ctx context.Context, sql string) error {
-	address, err := d.container.ConnectionString(ctx, "sslmode=disable")
-	if err != nil {
-		return err
-	}
-	conn, err := pgx.Connect(ctx, address)
+	conn, err := d.connect(ctx, "")
 	if err != nil {
 		return err
 	}
@@ -132,15 +140,68 @@ func (d *postgresServer) exec(ctx context.Context, sql string) error {
 	return err
 }
 
+// connect connects this process as the administrator to the database name, or to the administrator's
+// own when name is empty.
+func (d *postgresServer) connect(ctx context.Context, name string) (*pgx.Conn, error) {
+	address, err := d.container.ConnectionString(ctx, "sslmode=disable")
+	if err != nil {
+		return nil, err
+	}
+	config, err := pgx.ParseConfig(address)
+	if err != nil {
+		return nil, err
+	}
+	if name != "" {
+		config.Database = name
+	}
+	return pgx.ConnectConfig(ctx, config)
+}
+
 // create creates an empty database that the role identity owns, and returns the address at which
 // Identity reaches it, without a password.
 func (d *postgresServer) create(t *testing.T) string {
+	t.Helper()
+	return d.database(t).url
+}
+
+// scenarioDatabase is the database of one scenario, which Identity reaches at url.
+type scenarioDatabase struct {
+	server    *postgresServer
+	name, url string
+}
+
+// database creates an empty database that the role identity owns.
+func (d *postgresServer) database(t *testing.T) *scenarioDatabase {
 	t.Helper()
 	name := fmt.Sprintf("identity_%d", databases.Add(1))
 	if err := d.exec(context.Background(), "CREATE DATABASE "+name+" OWNER identity"); err != nil {
 		t.Fatal(err)
 	}
-	return fmt.Sprintf("postgres://identity@%s:5432/%s?sslmode=disable", d.alias, name)
+	return &scenarioDatabase{server: d, name: name, url: fmt.Sprintf("postgres://identity@%s:5432/%s?sslmode=disable", d.alias, name)}
+}
+
+// advance moves time forward by elapsed for every session in the database, as if that long had passed
+// since each sign-in and each request it last recorded. The scenarios cannot wait for the hour and
+// the twelve hours of the session's limits, so this stands in for the clock; every outcome is still
+// read from Identity's answers and events.
+func (s *scenarioDatabase) advance(t *testing.T, elapsed time.Duration) {
+	t.Helper()
+	s.exec(t, "UPDATE session SET signed_in_at = signed_in_at - make_interval(secs => $1), last_seen_at = last_seen_at - make_interval(secs => $1)",
+		elapsed.Seconds())
+}
+
+// exec runs sql in the database as the administrator.
+func (s *scenarioDatabase) exec(t *testing.T, sql string, arguments ...any) {
+	t.Helper()
+	ctx := context.Background()
+	conn, err := s.server.connect(ctx, s.name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(ctx)
+	if _, err := conn.Exec(ctx, sql, arguments...); err != nil {
+		t.Fatalf("%s: %v", sql, err)
+	}
 }
 
 // inputs is what one Identity instance reads, in a directory that it mounts at /etc/identity: its
@@ -156,6 +217,7 @@ const (
 	workloadSigningKey  = "secrets/workload-signing-key.pem"
 	databasePassword    = "secrets/database-password"
 	keycloakSecret      = "secrets/keycloak-client-secret"
+	keycloakAdminSecret = "secrets/keycloak-admin-client-secret"
 	identityCertificate = "tls/identity.crt"
 	identityKey         = "tls/identity.key"
 	trustStore          = "tls/ca.crt"
@@ -172,8 +234,10 @@ func newInputs(t *testing.T, databaseURL string) *inputs {
 	in.write(t, databasePassword, []byte(password+"\n"))
 	in.write(t, internalSigningKey, fixture.SigningKey(t))
 	in.write(t, workloadSigningKey, fixture.SigningKey(t))
-	// A scenario that signs in replaces the secret with the one that the realm gives the client identity.
+	// A scenario that signs in replaces the secrets with those that the realm gives the clients
+	// identity and identity-admin.
 	in.write(t, keycloakSecret, []byte(rand.Text()))
+	in.write(t, keycloakAdminSecret, []byte(rand.Text()))
 	in.write(t, configFile, []byte(fmt.Sprintf(`revision: %s
 listen: ":8443"
 tls:
@@ -193,9 +257,13 @@ keycloak:
   realm: %[13]s
   client_id: %[14]s
   client_secret_file: %[2]s/%[15]s
+  admin_client_id: %[16]s
+  admin_client_secret_file: %[2]s/%[17]s
+kafka:
+  brokers: ["%[18]s:9092"]
 `, revision, inputsDir, identityCertificate, identityKey, trustStore, databaseURL, databasePassword,
 		internalSigningKey, workloadSigningKey, applicationOrigin, authenticationHostname, keycloakName, realmName,
-		identityClientID, keycloakSecret)))
+		identityClientID, keycloakSecret, adminClientID, keycloakAdminSecret, kafkaName)))
 	return in
 }
 
@@ -220,6 +288,16 @@ func (in *inputs) write(t *testing.T, name string, content []byte) {
 	if err := os.Rename(next, path); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// read returns the content of one input file.
+func (in *inputs) read(t *testing.T, name string) []byte {
+	t.Helper()
+	content, err := os.ReadFile(filepath.Join(in.dir, name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return content
 }
 
 // remove removes one input file.
@@ -326,6 +404,29 @@ func (i *identity) url(t *testing.T, path string) string {
 		t.Fatal(err)
 	}
 	return endpoint + path
+}
+
+// send sends one request with body, which may be nil, and without a client certificate, as a caller
+// through Edge's listeners does, and returns the answer with its body read.
+func (i *identity) send(t *testing.T, method, path string, header http.Header, body []byte) (*http.Response, []byte) {
+	t.Helper()
+	request, err := http.NewRequest(method, i.url(t, path), bytes.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, values := range header {
+		request.Header[name] = values
+	}
+	answer, err := i.client(nil).Do(request)
+	if err != nil {
+		t.Fatalf("%s %s: %v", method, path, err)
+	}
+	defer answer.Body.Close()
+	answered, err := io.ReadAll(answer.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return answer, answered
 }
 
 // do sends one request without a body, presenting certificate when it is not nil, and returns the
@@ -449,18 +550,50 @@ func forwarded() http.Header {
 	}
 }
 
-// authenticate calls the authentication endpoint as Edge does for a request on an authenticated route:
-// with Edge's certificate and the forwarded headers, and with the browser's session cookie when cookie
-// is not empty. It returns the request ID that it sent with the answer.
-func (i *identity) authenticate(t *testing.T, cookie string) (requestID string, answer *http.Response, body []byte) {
+// edgeCall is what Edge sends Identity's authentication endpoint about the request it authenticates
+// (design section 05). An empty method is GET, an empty proto https, an empty request ID a new one,
+// and a nil origin no Origin header. websocket marks a WebSocket handshake, which Edge authenticates
+// with the same call. header adds further headers.
+type edgeCall struct {
+	cookie, method, proto, requestID string
+	origin                           *string
+	websocket                        bool
+	header                           http.Header
+}
+
+// call calls the authentication endpoint as Edge does for a request on an authenticated route: with
+// Edge's certificate, the forwarded headers and the browser's session cookie when there is one. It
+// returns the request ID that it sent with the answer.
+func (i *identity) call(t *testing.T, c edgeCall) (requestID string, answer *http.Response, body []byte) {
 	t.Helper()
 	_, _, edge := ca.Issue(t, "edge")
 	header := forwarded()
-	if cookie != "" {
-		header.Set("Cookie", sessionCookie+"="+cookie)
+	header.Set("X-Forwarded-Method", cmp.Or(c.method, http.MethodGet))
+	header.Set("X-Forwarded-Proto", cmp.Or(c.proto, "https"))
+	if c.requestID != "" {
+		header.Set("X-Request-Id", c.requestID)
+	}
+	if c.websocket {
+		header.Set("X-Forwarded-Uri", "/api/collaboration/v1/documents/42/live")
+	}
+	if c.origin != nil {
+		header["Origin"] = []string{*c.origin}
+	}
+	if c.cookie != "" {
+		header.Set("Cookie", sessionCookie+"="+c.cookie)
+	}
+	for name, values := range c.header {
+		header[name] = values
 	}
 	answer, body = i.do(t, http.MethodGet, authenticationPath, header, &edge)
 	return header.Get("X-Request-Id"), answer, body
+}
+
+// authenticate calls the authentication endpoint for a GET without Origin, with the browser's session
+// cookie when cookie is not empty.
+func (i *identity) authenticate(t *testing.T, cookie string) (requestID string, answer *http.Response, body []byte) {
+	t.Helper()
+	return i.call(t, edgeCall{cookie: cookie})
 }
 
 // The cookies of a browser at Identity (design section 04).
