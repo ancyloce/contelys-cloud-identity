@@ -21,7 +21,9 @@ import (
 var ErrUnknown = errors.New("no principal has that identifier")
 
 // Store is Identity's database. Atomically runs work in one transaction, which commits when work
-// returns nil and is rolled back otherwise. The other methods read outside a transaction.
+// returns nil and is rolled back otherwise. It runs work again when the database aborted the
+// transaction to break a deadlock, so work sets what it reports anew on each run. The other methods
+// read outside a transaction.
 type Store interface {
 	Atomically(ctx context.Context, work func(Tx) error) error
 	// Operation returns the operation that id names with its pending steps and whether it is still in
@@ -39,9 +41,10 @@ type Store interface {
 // Tx is Identity's database inside one transaction.
 type Tx interface {
 	signin.Publisher
-	// Lock locks the principal that id names until the transaction ends and returns it, whether its
-	// erasure is recorded, and false when there is none.
-	Lock(ctx context.Context, id string) (principal principals.Principal, erasing, found bool, err error)
+	// Lock locks the principal that id names until the transaction ends and returns it, and false when
+	// there is none. Erasing reports whether an erasure of the principal is recorded.
+	Lock(ctx context.Context, id string) (principal principals.Principal, found bool, err error)
+	Erasing(ctx context.Context, principal string) (bool, error)
 	// Save writes the principal's state, authority version, name and address. The authority version
 	// never falls.
 	Save(ctx context.Context, principal principals.Principal) error
@@ -129,12 +132,16 @@ type Service struct {
 func (s Service) Start(ctx context.Context, r Request) (string, error) {
 	operation := operations.New(r.Kind, r.Principal, r.Operator, r.Reason, s.Registered, s.Now())
 	err := s.Store.Atomically(ctx, func(tx Tx) error {
-		principal, erasing, found, err := tx.Lock(ctx, r.Principal)
+		principal, found, err := tx.Lock(ctx, r.Principal)
 		if err != nil {
 			return err
 		}
 		if !found {
 			return ErrUnknown
+		}
+		erasing, err := tx.Erasing(ctx, principal.ID)
+		if err != nil {
+			return err
 		}
 		next, err := transition(r.Kind, principal, erasing)
 		if err != nil {

@@ -36,10 +36,10 @@ func (s Service) Reapply(ctx context.Context, events []principals.Event) (Reappl
 		now := s.Now()
 		// changes holds what the reading changed of each principal, and changed the principals in the
 		// order of their first change.
-		changes := map[string]change{}
+		changes := map[string]operations.Reading{}
 		var changed []string
 		for _, event := range events {
-			principal, _, found, err := tx.Lock(ctx, event.Principal)
+			principal, found, err := tx.Lock(ctx, event.Principal)
 			if err != nil {
 				return err
 			}
@@ -47,7 +47,7 @@ func (s Service) Reapply(ctx context.Context, events []principals.Event) (Reappl
 				if err := tx.Insert(ctx, principals.Recorded(event)); err != nil {
 					return err
 				}
-				changes[event.Principal] = change{recorded: true}
+				changes[event.Principal] = operations.Reading{Recorded: true}
 				changed = append(changed, event.Principal)
 				result.Recorded++
 				continue
@@ -57,11 +57,11 @@ func (s Service) Reapply(ctx context.Context, events []principals.Event) (Reappl
 			}
 			first, seen := changes[principal.ID]
 			if !seen {
-				first = change{before: principal}
+				first = operations.Reading{Before: principal}
 				changes[principal.ID] = first
 				changed = append(changed, principal.ID)
 			}
-			next := principal.Reapply(event, first.recorded)
+			next := principal.Reapply(event, first.Recorded)
 			if err := tx.Save(ctx, next); err != nil {
 				return err
 			}
@@ -74,15 +74,14 @@ func (s Service) Reapply(ctx context.Context, events []principals.Event) (Reappl
 			result.Applied++
 		}
 		for _, id := range changed {
-			principal, _, _, err := tx.Lock(ctx, id)
+			principal, _, err := tx.Lock(ctx, id)
 			if err != nil {
 				return err
 			}
-			kind, needed := operations.Restoring(changes[id].before, changes[id].recorded, principal)
+			operation, needed := operations.Restoring(changes[id], principal, s.Registered, now)
 			if !needed {
 				continue
 			}
-			operation := operations.New(kind, id, operations.Restorer, operations.RestoreReason, s.Registered, now)
 			if err := tx.Record(ctx, operation); err != nil {
 				return err
 			}
@@ -97,13 +96,6 @@ func (s Service) Reapply(ctx context.Context, events []principals.Event) (Reappl
 		return Reapplied{}, err
 	}
 	return result, nil
-}
-
-// change is what the reading changed of one principal: its state before the reading's first change,
-// unless the reading recorded it because the database did not know it.
-type change struct {
-	before   principals.Principal
-	recorded bool
 }
 
 // endAgain ends the sessions that an applied event ended before the restore.

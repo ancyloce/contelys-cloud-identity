@@ -45,7 +45,8 @@ type Account struct {
 }
 
 // Store is Identity's database as registration uses it. Atomically runs work in one transaction, which
-// commits when work returns nil.
+// commits when work returns nil. It runs work again when the database aborted the transaction to
+// break a deadlock.
 type Store interface {
 	Atomically(ctx context.Context, work func(Tx) error) error
 	// DeleteRequestsBefore removes the registration requests recorded before cutoff.

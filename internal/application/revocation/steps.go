@@ -92,22 +92,22 @@ func (s Service) Commands(ctx context.Context, job KeycloakCommands) (bool, erro
 	if err != nil {
 		return false, err
 	}
-	want := operations.AccountTarget(operation.Kind, principal, progress.Pending)
+	want, done := operations.AccountTarget(operation.Kind, principal, progress.Pending)
 	if account != "" {
 		if err := s.converge(ctx, account, want); err != nil {
 			return false, err
 		}
 	}
-	if operation.Kind == operations.Erase && want != principals.AccountDeleted {
+	if !done {
 		return false, nil
 	}
-	return s.finish(ctx, operation.ID, operations.Step{Kind: operations.Keycloak, Target: operations.Account}, 0,
+	return s.finish(ctx, operation.ID, operations.AccountStep, 0,
 		func(tx Tx, operation operations.Operation, pending []operations.Step) error {
-			principal, _, _, err := tx.Lock(ctx, operation.Principal)
+			principal, _, err := tx.Lock(ctx, operation.Principal)
 			if err != nil {
 				return err
 			}
-			if operations.AccountTarget(operation.Kind, principal, pending) != want {
+			if still, _ := operations.AccountTarget(operation.Kind, principal, pending); still != want {
 				return errNotConfirmed
 			}
 			return nil
@@ -218,6 +218,7 @@ func (s Service) finish(ctx context.Context, id string, step operations.Step, ac
 	holds func(Tx, operations.Operation, []operations.Step) error) (bool, error) {
 	succeeded := false
 	err := s.Store.Atomically(ctx, func(tx Tx) error {
+		succeeded = false
 		operation, inProgress, err := tx.LockOperation(ctx, id)
 		if err != nil || !inProgress {
 			return err
@@ -239,10 +240,10 @@ func (s Service) finish(ctx context.Context, id string, step operations.Step, ac
 		if err != nil {
 			return err
 		}
+		if operations.OnlyKeycloakPending(pending) {
+			return tx.Schedule(ctx, KeycloakCommands{Operation: id})
+		}
 		if len(pending) > 0 {
-			if pending[0].Kind == operations.Keycloak && len(pending) == 1 {
-				return tx.Schedule(ctx, KeycloakCommands{Operation: id})
-			}
 			return nil
 		}
 		if err := tx.Succeed(ctx, id, now); err != nil {
@@ -252,7 +253,7 @@ func (s Service) finish(ctx context.Context, id string, step operations.Step, ac
 		if operation.Kind != operations.Erase {
 			return nil
 		}
-		principal, _, _, err := tx.Lock(ctx, operation.Principal)
+		principal, _, err := tx.Lock(ctx, operation.Principal)
 		if err != nil || principal.State == principals.Erased {
 			return err
 		}
@@ -308,7 +309,7 @@ func (s Service) Compare(ctx context.Context) (int, error) {
 			if !ok {
 				continue
 			}
-			want := principal.Account()
+			want := principal.AccountState()
 			if matches(account, want) {
 				continue
 			}

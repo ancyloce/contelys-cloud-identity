@@ -62,7 +62,8 @@ type Admin interface {
 }
 
 // Store is Identity's database. Atomically runs work in one transaction, which commits when work
-// returns nil and is rolled back otherwise.
+// returns nil and is rolled back otherwise. It runs work again when the database aborted the
+// transaction to break a deadlock, so work sets what it reports anew on each run.
 type Store interface {
 	Atomically(ctx context.Context, work func(Tx) error) error
 }
