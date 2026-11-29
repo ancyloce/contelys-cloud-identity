@@ -62,9 +62,19 @@ func NewAuthority() (*Authority, error) {
 // endpoint.
 func (a *Authority) Issue(t testing.TB, name string) (certificatePEM, keyPEM []byte, pair tls.Certificate) {
 	t.Helper()
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	certificatePEM, keyPEM, pair, err := a.IssueCertificate(name)
 	if err != nil {
 		t.Fatal(err)
+	}
+	return certificatePEM, keyPEM, pair
+}
+
+// IssueCertificate is Issue for code that runs outside a test, such as the environment that a run
+// shares.
+func (a *Authority) IssueCertificate(name string) (certificatePEM, keyPEM []byte, pair tls.Certificate, err error) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, nil, tls.Certificate{}, err
 	}
 	template := &x509.Certificate{
 		SerialNumber: serial(),
@@ -77,19 +87,19 @@ func (a *Authority) Issue(t testing.TB, name string) (certificatePEM, keyPEM []b
 	}
 	der, err := x509.CreateCertificate(rand.Reader, template, a.certificate, &key.PublicKey, a.key)
 	if err != nil {
-		t.Fatal(err)
+		return nil, nil, tls.Certificate{}, err
 	}
 	pkcs8, err := x509.MarshalPKCS8PrivateKey(key)
 	if err != nil {
-		t.Fatal(err)
+		return nil, nil, tls.Certificate{}, err
 	}
 	certificatePEM = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
 	keyPEM = pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: pkcs8})
 	pair, err = tls.X509KeyPair(certificatePEM, keyPEM)
 	if err != nil {
-		t.Fatal(err)
+		return nil, nil, tls.Certificate{}, err
 	}
-	return certificatePEM, keyPEM, pair
+	return certificatePEM, keyPEM, pair, nil
 }
 
 // Pool is a certificate pool that trusts only this authority.

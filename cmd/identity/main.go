@@ -18,6 +18,7 @@ import (
 	"os/signal"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 	_ "time/tzdata" // The image FROM scratch holds no time-zone data of its own.
@@ -34,8 +35,11 @@ import (
 	"github.com/ancyloce/contelys-cloud-identity/internal/application/admission"
 	"github.com/ancyloce/contelys-cloud-identity/internal/application/principals"
 	"github.com/ancyloce/contelys-cloud-identity/internal/application/registration"
+	"github.com/ancyloce/contelys-cloud-identity/internal/application/revocation"
 	"github.com/ancyloce/contelys-cloud-identity/internal/application/signin"
 	issuing "github.com/ancyloce/contelys-cloud-identity/internal/application/tokens"
+	"github.com/ancyloce/contelys-cloud-identity/internal/infrastructure/clients/authorityminimums"
+	"github.com/ancyloce/contelys-cloud-identity/internal/infrastructure/events"
 	"github.com/ancyloce/contelys-cloud-identity/internal/infrastructure/keycloak"
 	"github.com/ancyloce/contelys-cloud-identity/internal/infrastructure/postgres"
 	"github.com/ancyloce/contelys-cloud-identity/internal/infrastructure/signing"
@@ -105,6 +109,12 @@ type settings struct {
 		// events (design section 08).
 		Brokers []string `yaml:"brokers"`
 	} `yaml:"kafka"`
+	Edge struct {
+		// InternalURL is the address of Edge's internal listener, such as https://edge:9444, through
+		// which Identity installs minimum authority versions in the registered domain services
+		// (design section 07). Edge's certificate carries the name edge (ADR 0039).
+		InternalURL string `yaml:"internal_url"`
+	} `yaml:"edge"`
 	// AccessFiles is the directory of the access files of the installed set, one access/<target
 	// slug>.yaml of the shared contracts for each target, which the deployment renders (Identity ADR
 	// 0009). Identity reads them at its start.
@@ -134,6 +144,7 @@ func validate(s settings) error {
 		{"keycloak.client_secret_file", s.Keycloak.ClientSecretFile},
 		{"keycloak.admin_client_id", s.Keycloak.AdminClientID},
 		{"keycloak.admin_client_secret_file", s.Keycloak.AdminClientSecretFile},
+		{"edge.internal_url", s.Edge.InternalURL},
 		{"access_files", s.AccessFiles},
 	} {
 		if setting.value == "" {
@@ -175,7 +186,7 @@ func run(ctx context.Context, args []string, out io.Writer) int {
 		case args[0] == "health":
 			return checkHealth(ctx, args[1:], out)
 		case slices.Contains(commands.Kinds, args[0]):
-			return operate(args[0], args[1:], out)
+			return operate(ctx, args[0], args[1:], out)
 		}
 	}
 	return serve(ctx, args, out)
@@ -197,15 +208,52 @@ func configFlag(name string, args []string, out io.Writer) (string, bool) {
 	return *path, true
 }
 
-// operate runs the operator command kind. Recording the operation is not built yet, so a complete
-// command line is refused after it has been checked.
-func operate(kind string, args []string, out io.Writer) int {
-	if _, _, err := commands.ParseOperation(kind, args, out); err != nil {
+// operate runs the operator command kind: it records the operation in Identity's database, with the
+// registered domain services of the access files, and the jobs of the running instances carry it out
+// (design section 07). It exits 0 once the operation is recorded, 1 when the operation is refused or
+// cannot be recorded, and 2 for a command line or a configuration that it cannot use.
+func operate(ctx context.Context, kind string, args []string, out io.Writer) int {
+	path, request, err := commands.ParseOperation(kind, args, out)
+	if err != nil {
 		return 2
 	}
-	fmt.Fprintf(out, "identity %s: this version of Identity cannot record an operation yet\n", kind)
-	return 1
+	name := "identity " + kind
+	store, err := openConfig(path)
+	if err != nil {
+		fmt.Fprintln(out, name+":", err)
+		return 2
+	}
+	values := store.Current().Values
+	installed, err := readAccess(values.AccessFiles)
+	if err != nil {
+		fmt.Fprintln(out, name+":", err)
+		return 2
+	}
+	database, err := postgres.Open(values.Database.URL, values.Database.PasswordFile)
+	if err != nil {
+		fmt.Fprintln(out, name+":", err)
+		return 2
+	}
+	defer database.Close()
+	// River's client only inserts the jobs here, which the running instances work. It holds Identity's
+	// workers, because River accepts only the jobs of a kind that its workers know, and starts no queue,
+	// so that none of them runs in the command.
+	workers := river.NewWorkers()
+	jobs.Register(workers, jobs.UseCases{}, nil)
+	jobsClient, err := jobqueue.New(database.Pool(), jobqueue.Options{Workers: workers})
+	if err != nil {
+		fmt.Fprintln(out, name+":", err)
+		return 1
+	}
+	ctx, cancel := context.WithTimeout(ctx, operatorTimeout)
+	defer cancel()
+	return commands.Record(ctx, revocation.Service{
+		Store: database.Revocation(jobsClient), Registered: installed.registered, Now: time.Now,
+	}, request, out)
 }
+
+// operatorTimeout bounds an operator command.
+const operatorTimeout = 30 * time.Second
 
 // openConfig opens the configuration file at path.
 func openConfig(path string) (*config.Store[settings], error) {
@@ -306,12 +354,12 @@ func serve(ctx context.Context, args []string, out io.Writer) int {
 		Internal: signing.KeyFiles{Signing: values.SigningKeys.Internal, Published: values.SigningKeys.Published.Internal},
 		Workload: signing.KeyFiles{Signing: values.SigningKeys.Workload, Published: values.SigningKeys.Published.Workload},
 	})
-	permits, err := readAccess(values.AccessFiles)
+	installed, err := readAccess(values.AccessFiles)
 	if err != nil {
 		logger.Error("the access files were refused", "error", err)
 		return 1
 	}
-	workloads := issuing.Workloads{Signer: keys, Secrets: values.SecretDigests, Permits: permits, Now: time.Now}
+	workloads := issuing.Workloads{Signer: keys, Secrets: values.SecretDigests, Permits: installed.permits, Now: time.Now}
 	// A browser's Origin never ends with a slash.
 	applicationOrigin := strings.TrimSuffix(values.ApplicationOrigin, "/")
 	// Identity trusts only the installation's certificate authority (ADR 0039).
@@ -343,6 +391,8 @@ func serve(ctx context.Context, args []string, out io.Writer) int {
 		Periodic: []jobqueue.Periodic{
 			{Every: sessionExpiryEvery, Args: signin.SessionExpiry{}},
 			{Every: registrationExpiryEvery, Args: registration.Expiry{}},
+			{Every: operationWatchEvery, Args: revocation.Watch{}},
+			{Every: comparisonEvery, Args: revocation.Comparison{}},
 		},
 		Logger: logger,
 	})
@@ -359,12 +409,38 @@ func serve(ctx context.Context, args []string, out io.Writer) int {
 		Attempts: database.Attempts(), Keycloak: authorizationServer, Admin: admin, Store: database.SignIn(jobsClient), Now: time.Now,
 	}
 	registering := registration.Service{Store: database.Registration(jobsClient), Accounts: admin, Now: time.Now}
-	jobs.Register(workers, jobs.UseCases{SignIn: signIn, Registration: registering})
+	revoking := revocation.Service{
+		Store: database.Revocation(jobsClient), Registered: installed.registered, Accounts: admin,
+		Minimums: authorityminimums.Client{
+			Edge: values.Edge.InternalURL,
+			// Each call carries its trace to the registered domain service (ADR 0026).
+			HTTP: &http.Client{
+				Transport: telemetry.Transport(&http.Transport{TLSClientConfig: &tls.Config{RootCAs: authority, ServerName: edgeName}}),
+				Timeout:   edgeTimeout,
+			},
+			// Identity mints the workload tokens of its own calls in process (design section 06).
+			Token: func(target string) (string, error) {
+				issued, err := workloads.Own(target)
+				return issued.Token, err
+			},
+		},
+		Issuer: authorizationServer.Issuer(), Now: time.Now,
+	}
+	jobs.Register(workers, jobs.UseCases{SignIn: signIn, Registration: registering, Revocation: revoking}, logger)
+	// The reading of Identity's own topic comes before River's jobs and the relay start: a job that
+	// raised a principal's revision first would make the reading skip that principal's events, and a
+	// relay that published first would move the positions past events not read yet (Identity ADR 0008).
+	reader := events.Reader{Pool: database.Pool(), Brokers: values.Kafka.Brokers}
+	var topicRead atomic.Bool
 	started := make(chan struct{})
 	go func() {
 		if !migrate(ctx, database, logger) {
 			return
 		}
+		if !readOwnTopic(ctx, reader, revoking, logger) {
+			return
+		}
+		topicRead.Store(true)
 		if err := jobsClient.Start(ctx); err != nil {
 			logger.Error("the jobs could not start", "error", err)
 			return
@@ -404,6 +480,13 @@ func serve(ctx context.Context, args []string, out io.Writer) int {
 		// publishes is a signal that does not take the instance out of routing.
 		health.Check{Name: "database", Required: true, Run: database.Check},
 		health.Check{Name: "signing-keys", Required: true, Run: keys.Check},
+		// Admission reopens only once every revocation that the topic records is re-applied.
+		health.Check{Name: "own-topic", Required: true, Run: func(context.Context) error {
+			if !topicRead.Load() {
+				return errTopicNotRead
+			}
+			return nil
+		}},
 		health.Check{Name: "relay", Required: false, Run: relay.Check},
 	)
 	server := &http.Server{
@@ -447,6 +530,14 @@ const callbackPath = "/api/identity/v1/session/callback"
 // keycloakTimeout bounds each call to Keycloak.
 const keycloakTimeout = 5 * time.Second
 
+// edgeName is the name that Edge's certificate carries (ADR 0039), and edgeTimeout bounds each call
+// through its internal listener. An installation waits for the protected writes in progress of its
+// principal to commit (ADR 0050), so it may take longer than a read.
+const (
+	edgeName    = "edge"
+	edgeTimeout = 20 * time.Second
+)
+
 // migrationRetry is how long an instance waits before it tries its migrations again.
 const migrationRetry = 2 * time.Second
 
@@ -457,6 +548,11 @@ const (
 	jobConcurrency          = 10
 	sessionExpiryEvery      = time.Minute
 	registrationExpiryEvery = time.Hour
+	// operationWatchEvery is how often the pending steps of the operations are repeated and an
+	// operation in progress beyond its threshold is signalled, and comparisonEvery how often Keycloak's
+	// accounts are compared with Identity's principals, a provisional value.
+	operationWatchEvery = time.Minute
+	comparisonEvery     = time.Hour
 	// relayEvery is how long the relay waits before it looks for events again.
 	relayEvery = time.Second
 )
@@ -476,6 +572,37 @@ func migrate(ctx context.Context, database *postgres.Database, logger *slog.Logg
 		case <-ctx.Done():
 			return false
 		case <-time.After(migrationRetry):
+		}
+	}
+}
+
+// errTopicNotRead is the readiness failure of an instance that has not read its own topic yet.
+var errTopicNotRead = errors.New("Identity's own topic is not read yet")
+
+// topicRetry is how long an instance waits before it reads its own topic again.
+const topicRetry = 2 * time.Second
+
+// readOwnTopic reads Identity's own topic from the last position that its database recorded as
+// published and re-applies what it finds, before the instance reports ready (Identity ADR 0008), and
+// tries again until it succeeds, so that an instance that starts while Kafka cannot be reached stays
+// not ready until it can. It reports false when ctx ended first.
+func readOwnTopic(ctx context.Context, reader events.Reader, revoking revocation.Service, logger *slog.Logger) bool {
+	for {
+		found, err := reader.Read(ctx)
+		var result revocation.Reapplied
+		if err == nil {
+			result, err = revoking.Reapply(ctx, found)
+		}
+		if err == nil {
+			logger.Info("Identity's own topic is read", "events", result.Events, "applied", result.Applied,
+				"recorded", result.Recorded, "operations", result.Operations)
+			return true
+		}
+		logger.Warn("Identity's own topic could not be read, and is read again", "error", err)
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(topicRetry):
 		}
 	}
 }

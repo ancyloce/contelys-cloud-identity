@@ -28,12 +28,16 @@ func Digest(secret string) []byte {
 // EndCause is why a session ended, which its record keeps (design section 08).
 type EndCause string
 
-// The causes of a session's end (design section 04). The revocation of a whole principal adds its own
-// with T17.
+// The causes of a session's end (design section 04).
 const (
 	SignedOut           EndCause = "sign_out"
 	LoggedOutAtKeycloak EndCause = "back_channel_logout"
 	PastItsLimit        EndCause = "limit"
+	// Revoked is the disable or the erasure of the session's principal (design section 07).
+	Revoked EndCause = "revocation"
+	// Restored is an ending that the reading of Identity's own topic at start re-applies after a
+	// restore (Identity ADR 0008).
+	Restored EndCause = "restore"
 )
 
 // The limits of a session (design section 04). Both are provisional values.

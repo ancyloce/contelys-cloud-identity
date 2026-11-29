@@ -84,6 +84,11 @@ func New(settings Settings) *Keycloak {
 	}
 }
 
+// Issuer is the realm's public issuer, which every subject that Identity links comes from.
+func (k *Keycloak) Issuer() string {
+	return k.issuer
+}
+
 // AuthorizationURL is where a browser signs in for attempt: Keycloak's authorization endpoint with the
 // attempt's state, nonce and PKCE challenge.
 func (k *Keycloak) AuthorizationURL(attempt sessions.Attempt) string {

@@ -19,6 +19,7 @@ import (
 	"golang.org/x/oauth2/clientcredentials"
 
 	"github.com/ancyloce/contelys-cloud-identity/internal/application/registration"
+	"github.com/ancyloce/contelys-cloud-identity/internal/application/revocation"
 	"github.com/ancyloce/contelys-cloud-identity/internal/application/signin"
 )
 
@@ -51,6 +52,7 @@ type Admin struct {
 var (
 	_ signin.Admin          = (*Admin)(nil)
 	_ registration.Accounts = (*Admin)(nil)
+	_ revocation.Accounts   = (*Admin)(nil)
 )
 
 // NewAdmin returns the Admin API of settings. It reads the service account's secret only when it asks
@@ -101,6 +103,7 @@ func (a *Admin) CreateAccount(ctx context.Context, address string) (string, bool
 type account struct {
 	ID            string `json:"id"`
 	Username      string `json:"username"`
+	Enabled       bool   `json:"enabled"`
 	EmailVerified bool   `json:"emailVerified"`
 	// CreatedTimestamp is in milliseconds since the epoch.
 	CreatedTimestamp int64 `json:"createdTimestamp"`
@@ -166,23 +169,43 @@ const pageSize = 100
 // before createdBefore, page by page.
 func (a *Admin) UnverifiedAccounts(ctx context.Context, createdBefore time.Time) ([]registration.Account, error) {
 	var old []registration.Account
-	for first := 0; ; first += pageSize {
-		var page []account
-		query := url.Values{"emailVerified": {"false"}, "briefRepresentation": {"true"}, "first": {fmt.Sprint(first)}, "max": {fmt.Sprint(pageSize)}}
-		status, _, err := a.call(ctx, http.MethodGet, "/users?"+query.Encode(), nil, &page)
-		if err != nil {
-			return nil, err
-		}
-		if err := expect(status, "list the unverified accounts", http.StatusOK); err != nil {
-			return nil, err
-		}
+	err := a.pages(ctx, url.Values{"emailVerified": {"false"}}, "list the unverified accounts", func(page []account) error {
 		for _, p := range page {
 			if r := p.registration(); !r.Verified && r.Created.Before(createdBefore) {
 				old = append(old, r)
 			}
 		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return old, nil
+}
+
+// pages calls each with the realm's accounts that filter selects, in their brief representation, page
+// by page, until each returns an error or the realm has no more. action names the listing for an
+// answer that is not 200.
+func (a *Admin) pages(ctx context.Context, filter url.Values, action string, each func([]account) error) error {
+	query := url.Values{"briefRepresentation": {"true"}, "max": {fmt.Sprint(pageSize)}}
+	for name, values := range filter {
+		query[name] = values
+	}
+	for first := 0; ; first += pageSize {
+		var page []account
+		query.Set("first", fmt.Sprint(first))
+		status, _, err := a.call(ctx, http.MethodGet, "/users?"+query.Encode(), nil, &page)
+		if err != nil {
+			return err
+		}
+		if err := expect(status, action, http.StatusOK); err != nil {
+			return err
+		}
+		if err := each(page); err != nil {
+			return err
+		}
 		if len(page) < pageSize {
-			return old, nil
+			return nil
 		}
 	}
 }
@@ -194,6 +217,76 @@ func (a *Admin) DeleteAccount(ctx context.Context, id string) error {
 		return err
 	}
 	return expect(status, "delete an account", http.StatusNoContent, http.StatusNotFound)
+}
+
+// Account returns whether the account that id names is enabled, and false when there is none.
+func (a *Admin) Account(ctx context.Context, id string) (revocation.Account, bool, error) {
+	var found account
+	status, _, err := a.call(ctx, http.MethodGet, "/users/"+url.PathEscape(id), nil, &found)
+	switch {
+	case err != nil:
+		return revocation.Account{}, false, err
+	case status == http.StatusNotFound:
+		return revocation.Account{}, false, nil
+	}
+	if err := expect(status, "read an account", http.StatusOK); err != nil {
+		return revocation.Account{}, false, err
+	}
+	return revocation.Account{ID: found.ID, Enabled: found.Enabled}, true, nil
+}
+
+// SetEnabled enables or disables the account. It reads the account's whole representation and writes
+// it back with enabled changed, so that the update keeps every attribute of the account.
+func (a *Admin) SetEnabled(ctx context.Context, id string, enabled bool) error {
+	var representation map[string]any
+	status, _, err := a.call(ctx, http.MethodGet, "/users/"+url.PathEscape(id), nil, &representation)
+	if err != nil {
+		return err
+	}
+	if err := expect(status, "read an account", http.StatusOK); err != nil {
+		return err
+	}
+	representation["enabled"] = enabled
+	status, _, err = a.call(ctx, http.MethodPut, "/users/"+url.PathEscape(id), representation, nil)
+	if err != nil {
+		return err
+	}
+	return expect(status, "change whether an account is enabled", http.StatusNoContent)
+}
+
+// SignOut signs every login session of the account out, which also makes Keycloak send its
+// back-channel logout for each.
+func (a *Admin) SignOut(ctx context.Context, id string) error {
+	status, _, err := a.call(ctx, http.MethodPost, "/users/"+url.PathEscape(id)+"/logout", nil, nil)
+	if err != nil {
+		return err
+	}
+	return expect(status, "sign an account out", http.StatusNoContent)
+}
+
+// LoginSessions returns how many login sessions the account has.
+func (a *Admin) LoginSessions(ctx context.Context, id string) (int, error) {
+	var sessions []json.RawMessage
+	status, _, err := a.call(ctx, http.MethodGet, "/users/"+url.PathEscape(id)+"/sessions", nil, &sessions)
+	if err != nil {
+		return 0, err
+	}
+	if err := expect(status, "list an account's login sessions", http.StatusOK); err != nil {
+		return 0, err
+	}
+	return len(sessions), nil
+}
+
+// Accounts calls each with the realm's accounts, page by page, until each returns an error or the
+// realm has no more.
+func (a *Admin) Accounts(ctx context.Context, each func([]revocation.Account) error) error {
+	return a.pages(ctx, nil, "list the accounts", func(page []account) error {
+		accounts := make([]revocation.Account, 0, len(page))
+		for _, p := range page {
+			accounts = append(accounts, revocation.Account{ID: p.ID, Enabled: p.Enabled})
+		}
+		return each(accounts)
+	})
 }
 
 // call sends one request to the Admin API with the service account's token, with body as JSON when
@@ -222,6 +315,11 @@ func (a *Admin) call(ctx context.Context, method, path string, body, into any) (
 	}
 	answer, err := a.settings.Client.Do(request)
 	if err != nil {
+		// The cause alone, because the address names an account or a login session.
+		var failed *url.Error
+		if errors.As(err, &failed) {
+			err = failed.Err
+		}
 		return 0, nil, fmt.Errorf("the Admin API: %w", err)
 	}
 	defer answer.Body.Close()

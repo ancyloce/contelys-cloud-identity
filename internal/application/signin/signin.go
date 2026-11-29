@@ -62,7 +62,8 @@ type Admin interface {
 }
 
 // Store is Identity's database. Atomically runs work in one transaction, which commits when work
-// returns nil and is rolled back otherwise.
+// returns nil and is rolled back otherwise. It runs work again when the database aborted the
+// transaction to break a deadlock, so work sets what it reports anew on each run.
 type Store interface {
 	Atomically(ctx context.Context, work func(Tx) error) error
 }
@@ -87,13 +88,18 @@ type Tx interface {
 	EndSession(ctx context.Context, id string, now time.Time, cause sessions.EndCause) ([]sessions.Session, error)
 	EndLoginSession(ctx context.Context, loginSession string, now time.Time, cause sessions.EndCause) ([]sessions.Session, error)
 	EndOverdue(ctx context.Context, now time.Time, limit int) ([]sessions.Session, error)
+	Publisher
+	// Schedule records job, which a job of Identity carries out once the transaction commits.
+	Schedule(ctx context.Context, job Job) error
+}
+
+// Publisher writes the events of the principal family in a transaction.
+type Publisher interface {
 	// Raise raises the revision of principal for one event, and returns its authority version and
 	// its new revision.
 	Raise(ctx context.Context, principal string) (authorityVersion, revision int64, err error)
 	// Publish writes events to the outbox, which publishes them once the transaction commits.
 	Publish(ctx context.Context, events ...principals.Event) error
-	// Schedule records job, which a job of Identity carries out once the transaction commits.
-	Schedule(ctx context.Context, job Job) error
 }
 
 // LoginSessionDeletion is the job that deletes Keycloak's login session after a sign-out.
@@ -206,7 +212,7 @@ func (s Service) SignOut(ctx context.Context, session string) error {
 		if err != nil {
 			return err
 		}
-		if err := publishEndings(ctx, tx, ended); err != nil {
+		if err := PublishEndings(ctx, tx, ended); err != nil {
 			return err
 		}
 		for _, e := range ended {
@@ -240,7 +246,7 @@ func (s Service) BackChannelLogout(ctx context.Context, token string) (int, erro
 			return err
 		}
 		count = len(ended)
-		return publishEndings(ctx, tx, ended)
+		return PublishEndings(ctx, tx, ended)
 	})
 	return count, err
 }
@@ -265,7 +271,7 @@ func (s Service) Expire(ctx context.Context) error {
 				return err
 			}
 			count = len(ended)
-			return publishEndings(ctx, tx, ended)
+			return PublishEndings(ctx, tx, ended)
 		})
 		if err != nil || count < overdueBatch {
 			return err
@@ -273,10 +279,11 @@ func (s Service) Expire(ctx context.Context) error {
 	}
 }
 
-// publishEndings writes a SessionEnded for each session that ended, each of which raises the revision
-// of its principal (Q24 of the plan). The principals are raised in the order of their identifiers, so
-// that two transactions that end sessions of the same principals lock them in the same order.
-func publishEndings(ctx context.Context, tx Tx, ended []sessions.Session) error {
+// PublishEndings writes a SessionEnded for each session that ended, each of which raises the revision
+// of its principal (Q24 of the plan), whatever ended it. The principals are raised in the order of
+// their identifiers, so that two transactions that end sessions of the same principals lock them in the
+// same order.
+func PublishEndings(ctx context.Context, tx Publisher, ended []sessions.Session) error {
 	ended = slices.Clone(ended)
 	slices.SortFunc(ended, func(a, b sessions.Session) int { return strings.Compare(a.Principal, b.Principal) })
 	events := make([]principals.Event, 0, len(ended))

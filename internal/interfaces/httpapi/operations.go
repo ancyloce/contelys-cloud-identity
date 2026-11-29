@@ -20,7 +20,6 @@ import (
 	"github.com/ancyloce/contelys-cloud-identity/internal/application/registration"
 	"github.com/ancyloce/contelys-cloud-identity/internal/application/signin"
 	"github.com/ancyloce/contelys-cloud-identity/internal/application/tokens"
-	model "github.com/ancyloce/contelys-cloud-identity/internal/domain/principals"
 	"github.com/ancyloce/contelys-cloud-identity/internal/domain/registrations"
 	"github.com/ancyloce/contelys-cloud-identity/internal/domain/sessions"
 	"github.com/ancyloce/contelys-cloud-identity/internal/interfaces/httpapi/gen"
@@ -329,8 +328,9 @@ var principalID = regexp.MustCompile(`^[A-Za-z0-9-]{1,64}$`)
 
 // LookUpPrincipals answers 1 to 100 distinct identifiers of principals for a deployable whose workload
 // token, which the router verified, permits the lookup (design section 08). Each identifier is
-// answered once: with its principal's state, and its name and address unless it is erased, or among
-// the unknown ones. No error answer and no log line carries a name or an address.
+// answered once: with its principal's state, and its name and address unless it is erased or was
+// recorded without them after a restore, or among the unknown ones. No error answer and no log line
+// carries a name or an address.
 func (o operations) LookUpPrincipals(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	ids, ok := lookupBody(w, r)
@@ -346,7 +346,9 @@ func (o operations) LookUpPrincipals(w http.ResponseWriter, r *http.Request) {
 	result := gen.PrincipalLookupResult{Principals: []gen.FoundPrincipal{}, Unknown: lookup.Unknown}
 	for _, principal := range lookup.Found {
 		found := gen.FoundPrincipal{Id: principal.ID, State: gen.PrincipalState(principal.State)}
-		if principal.State != model.Erased {
+		// An erased principal has no name and no address any more, and one that the reading at start
+		// recorded after a restore never had them at Identity (design section 08).
+		if principal.Described() {
 			address := openapi_types.Email(principal.Address)
 			found.Name, found.Address = &principal.Name, &address
 		}
