@@ -20,3 +20,19 @@ ON CONFLICT (issuer, subject) DO NOTHING;
 UPDATE principal SET name = @name, address = @address
 WHERE id = @id
 RETURNING id, state, authority_version, revision, name, address, limit_key;
+
+-- name: DeletePrincipal :exec
+-- Removes a principal that its own transaction inserted, when another sign-in linked the subject first.
+DELETE FROM principal WHERE id = @id;
+
+-- name: RaiseRevision :one
+-- Every event of the principal family raises its principal's revision (design section 08). The row's
+-- lock orders the events of one principal as their transactions commit.
+UPDATE principal SET revision = revision + 1
+WHERE id = @id
+RETURNING authority_version, revision;
+
+-- name: FindPrincipal :one
+SELECT id, state, authority_version, revision, name, address, limit_key
+FROM principal
+WHERE id = @id;

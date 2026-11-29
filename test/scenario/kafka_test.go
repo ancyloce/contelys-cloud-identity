@@ -1,0 +1,221 @@
+//go:build scenario
+
+package scenario
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"strconv"
+	"testing"
+	"time"
+
+	"github.com/testcontainers/testcontainers-go"
+	"github.com/testcontainers/testcontainers-go/network"
+	"github.com/testcontainers/testcontainers-go/wait"
+	"github.com/twmb/franz-go/pkg/kgo"
+	"github.com/twmb/franz-go/pkg/kmsg"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
+	"google.golang.org/protobuf/reflect/protoregistry"
+
+	// The generated types register the messages of the principal family, which published decodes.
+	_ "github.com/ancyloce/contelys-cloud-identity/internal/infrastructure/events/gen"
+)
+
+const (
+	// kafkaImage is the Kafka of the tests, the pin of Notifications' scenarios.
+	kafkaImage = "apache/kafka:4.4.0@sha256:833b867a9585a141da455dc2b57431c65cbccb27f11c91f694444cca9f777e0f"
+	// kafkaName is Kafka's alias on the run's network, where Identity reaches it at port 9092.
+	kafkaName = "kafka"
+	// principalTopic is the topic of the principal family (design section 08).
+	principalTopic = "identity.principal"
+	// kafkaAdvertised is where the broker reads the listeners that it advertises, which the run writes
+	// once it knows the port that Docker mapped for this process.
+	kafkaAdvertised = "/tmp/advertised-listeners"
+)
+
+// The run's Kafka: its container, and the address at which this process reaches its broker.
+var (
+	kafkaContainer *testcontainers.DockerContainer
+	kafkaBrokers   string
+)
+
+// startKafka starts one broker in KRaft mode with two listeners: INTERNAL, which the containers reach
+// as kafka:9092, and EXTERNAL, which this process reaches through its mapped port. It then creates the
+// topic of the principal family, as Event Center does, with the retention of 15 days that design
+// section 08 asks for (X09 of the plan).
+func startKafka(ctx context.Context) error {
+	var err error
+	kafkaContainer, err = testcontainers.Run(ctx, kafkaImage,
+		network.WithNetwork([]string{kafkaName}, dockerNetwork),
+		testcontainers.WithExposedPorts("9093/tcp"),
+		testcontainers.WithEnv(map[string]string{
+			"KAFKA_NODE_ID":                                  "1",
+			"KAFKA_PROCESS_ROLES":                            "broker,controller",
+			"KAFKA_LISTENERS":                                "INTERNAL://0.0.0.0:9092,EXTERNAL://0.0.0.0:9093,CONTROLLER://0.0.0.0:9094",
+			"KAFKA_LISTENER_SECURITY_PROTOCOL_MAP":           "INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT",
+			"KAFKA_INTER_BROKER_LISTENER_NAME":               "INTERNAL",
+			"KAFKA_CONTROLLER_LISTENER_NAMES":                "CONTROLLER",
+			"KAFKA_CONTROLLER_QUORUM_VOTERS":                 "1@localhost:9094",
+			"KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR":         "1",
+			"KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR": "1",
+			"KAFKA_TRANSACTION_STATE_LOG_MIN_ISR":            "1",
+			"KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS":         "0",
+			"KAFKA_AUTO_CREATE_TOPICS_ENABLE":                "false",
+		}),
+		testcontainers.WithEntrypoint("sh", "-c",
+			"while [ ! -f "+kafkaAdvertised+" ]; do sleep 0.1; done; "+
+				"export KAFKA_ADVERTISED_LISTENERS=\"$(cat "+kafkaAdvertised+")\"; exec /etc/kafka/docker/run"),
+		testcontainers.WithLifecycleHooks(testcontainers.ContainerLifecycleHooks{
+			PostStarts: []testcontainers.ContainerHook{func(ctx context.Context, c testcontainers.Container) error {
+				if err := wait.ForMappedPort("9093/tcp").WaitUntilReady(ctx, c); err != nil {
+					return err
+				}
+				endpoint, err := c.PortEndpoint(ctx, "9093/tcp", "")
+				if err != nil {
+					return err
+				}
+				advertised := "INTERNAL://" + kafkaName + ":9092,EXTERNAL://" + endpoint
+				if err := c.CopyToContainer(ctx, []byte(advertised), kafkaAdvertised, 0o644); err != nil {
+					return err
+				}
+				return wait.ForLog("Kafka Server started").WithStartupTimeout(2*time.Minute).WaitUntilReady(ctx, c)
+			}},
+		}),
+	)
+	if err != nil {
+		return err
+	}
+	if kafkaBrokers, err = kafkaContainer.PortEndpoint(ctx, "9093/tcp", ""); err != nil {
+		return err
+	}
+	return createPrincipalTopic(ctx)
+}
+
+// createPrincipalTopic creates the topic of the principal family with three partitions and a retention
+// of 15 days.
+func createPrincipalTopic(ctx context.Context) error {
+	client, err := kgo.NewClient(kgo.SeedBrokers(kafkaBrokers))
+	if err != nil {
+		return err
+	}
+	defer client.Close()
+	request := kmsg.NewPtrCreateTopicsRequest()
+	topic := kmsg.NewCreateTopicsRequestTopic()
+	topic.Topic, topic.NumPartitions, topic.ReplicationFactor = principalTopic, 3, 1
+	retention := kmsg.NewCreateTopicsRequestTopicConfig()
+	retention.Name, retention.Value = "retention.ms", kmsg.StringPtr(strconv.FormatInt((15*24*time.Hour).Milliseconds(), 10))
+	topic.Configs = append(topic.Configs, retention)
+	request.Topics = append(request.Topics, topic)
+	response, err := request.RequestWith(ctx, client)
+	if err != nil {
+		return err
+	}
+	for _, created := range response.Topics {
+		if created.ErrorCode != 0 {
+			return fmt.Errorf("create the topic %s: error code %d", created.Topic, created.ErrorCode)
+		}
+	}
+	return nil
+}
+
+// published is one event of the principal family as a subscriber reads it from the topic: its
+// CloudEvents type and ID, its record key, and the fields that every message of the family carries.
+type published struct {
+	ID, Type, Key                 string
+	Principal, Session            string
+	AuthorityVersion, Revision    int64
+	SpecVersion, Source, Encoding string
+}
+
+// The types of the family's messages, as ce_type names them.
+const (
+	principalRegistered = "contelys.identity.v1.PrincipalRegistered"
+	sessionEnded        = "contelys.identity.v1.SessionEnded"
+)
+
+// eventsOf reads the topic from its start, as a new subscriber would, until it has caught up with the
+// topic and holds is true of the events about principal, and returns those events in the order of
+// their revisions. It counts as caught up after a poll of two seconds that brings no record. It fails
+// the scenario with what it read when holds is still false after timeout.
+func eventsOf(t *testing.T, principal string, timeout time.Duration, holds func([]published) bool) []published {
+	t.Helper()
+	client, err := kgo.NewClient(kgo.SeedBrokers(kafkaBrokers), kgo.ConsumeTopics(principalTopic),
+		kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	var found []published
+	for {
+		poll, cancelPoll := context.WithTimeout(ctx, 2*time.Second)
+		fetches := client.PollFetches(poll)
+		cancelPoll()
+		read := 0
+		fetches.EachRecord(func(record *kgo.Record) {
+			read++
+			if string(record.Key) != principal {
+				return
+			}
+			found = append(found, decode(t, record))
+			slices.SortStableFunc(found, func(a, b published) int { return int(a.Revision - b.Revision) })
+		})
+		if read == 0 && holds(found) {
+			return found
+		}
+		if ctx.Err() != nil {
+			t.Fatalf("after %s the events of the principal are %+v", timeout, found)
+		}
+	}
+}
+
+// decode reads one record of the family: the message that its ce_type names, in the Protobuf binary
+// encoding, with its CloudEvents headers.
+func decode(t *testing.T, record *kgo.Record) published {
+	t.Helper()
+	headers := map[string]string{}
+	for _, header := range record.Headers {
+		headers[header.Key] = string(header.Value)
+	}
+	event := published{
+		ID: headers["ce_id"], Type: headers["ce_type"], Key: string(record.Key),
+		SpecVersion: headers["ce_specversion"], Source: headers["ce_source"], Encoding: headers["content-type"],
+	}
+	kind, err := protoregistry.GlobalTypes.FindMessageByName(protoreflect.FullName(event.Type))
+	if err != nil {
+		t.Fatalf("the record of type %q: %v", event.Type, err)
+	}
+	message := kind.New().Interface()
+	if err := proto.Unmarshal(record.Value, message); err != nil {
+		t.Fatalf("the record of type %s: %v", event.Type, err)
+	}
+	fields := message.ProtoReflect()
+	field := func(name protoreflect.Name) protoreflect.Value {
+		descriptor := fields.Descriptor().Fields().ByName(name)
+		if descriptor == nil {
+			return protoreflect.Value{}
+		}
+		return fields.Get(descriptor)
+	}
+	event.Principal = field("principal_id").String()
+	event.AuthorityVersion = field("authority_version").Int()
+	event.Revision = field("revision").Int()
+	if session := field("session_id"); session.IsValid() {
+		event.Session = session.String()
+	}
+	return event
+}
+
+// ofType are the events of kind among events.
+func ofType(events []published, kind string) []published {
+	var matching []published
+	for _, event := range events {
+		if event.Type == kind {
+			matching = append(matching, event)
+		}
+	}
+	return matching
+}

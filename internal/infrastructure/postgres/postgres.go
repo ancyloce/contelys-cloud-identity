@@ -18,6 +18,9 @@ import (
 	"github.com/pressly/goose/v3"
 	"github.com/pressly/goose/v3/lock"
 
+	"github.com/ancyloce/contelys-cloud-libs-service/jobqueue"
+	"github.com/ancyloce/contelys-cloud-libs-service/outbox"
+
 	"github.com/ancyloce/contelys-cloud-identity/internal/infrastructure/postgres/gen"
 )
 
@@ -62,7 +65,8 @@ func Open(url, passwordFile string) (*Database, error) {
 	return &Database{pool: pool, queries: gen.New(pool)}, nil
 }
 
-// Migrate applies the migrations that the database lacks. Instances that start together take goose's
+// Migrate applies the migrations that the database lacks: Identity's own, then those of the shared
+// service library's outbox and of River (ADR 0034). Instances that start together take goose's
 // advisory lock on the database and migrate one at a time. Each version of Identity only adds to its
 // schema, and what a version stops using is removed by a later one, so the instances of the previous
 // version keep working while the next one migrates (ADR 0032).
@@ -84,8 +88,19 @@ func (d *Database) Migrate(ctx context.Context) error {
 	if _, err := provider.Up(ctx); err != nil {
 		return err
 	}
+	if err := outbox.Migrate(ctx, d.pool); err != nil {
+		return fmt.Errorf("the outbox's migrations: %w", err)
+	}
+	if err := jobqueue.Migrate(ctx, d.pool); err != nil {
+		return fmt.Errorf("River's migrations: %w", err)
+	}
 	d.migrated.Store(true)
 	return nil
+}
+
+// Pool is the database's connection pool, which the outbox's relay and River share with the stores.
+func (d *Database) Pool() *pgxpool.Pool {
+	return d.pool
 }
 
 // Check is the readiness signal of the database: the migrations are applied and principals can be

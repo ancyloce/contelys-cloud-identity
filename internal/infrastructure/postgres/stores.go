@@ -21,18 +21,33 @@ type Sessions struct{ db *Database }
 // Sessions returns the store of sessions.
 func (d *Database) Sessions() Sessions { return Sessions{db: d} }
 
-// Live returns the live session of a cookie's value, or admission.ErrNoSession.
-func (s Sessions) Live(ctx context.Context, cookie string) (admission.Live, error) {
-	row, err := s.db.queries.FindLiveSession(ctx, sessions.Digest(cookie))
+// Find returns the session of a cookie's value that has not ended, with its principal, or
+// admission.ErrNoSession.
+func (s Sessions) Find(ctx context.Context, cookie string) (admission.Found, error) {
+	row, err := s.db.queries.FindSession(ctx, sessions.Digest(cookie))
 	if errors.Is(err, pgx.ErrNoRows) {
-		return admission.Live{}, admission.ErrNoSession
+		return admission.Found{}, admission.ErrNoSession
 	}
 	if err != nil {
-		return admission.Live{}, err
+		return admission.Found{}, err
 	}
-	return admission.Live{
-		Session: row.ID, Principal: row.PrincipalID, AuthorityVersion: row.AuthorityVersion, LimitKey: row.LimitKey,
+	return admission.Found{
+		Session: sessions.Session{
+			ID: row.ID, Principal: row.PrincipalID, LoginSession: row.LoginSession,
+			SignedInAt: row.SignedInAt.Time, LastSeenAt: row.LastSeenAt.Time,
+		},
+		Principal: principals.Principal{
+			ID: row.PrincipalID, State: principals.State(row.State), AuthorityVersion: row.AuthorityVersion, LimitKey: row.LimitKey,
+		},
 	}, nil
+}
+
+// Seen records that the session of a cookie's value was seen at now, unless a request recorded it
+// within sessions.SeenInterval before now.
+func (s Sessions) Seen(ctx context.Context, cookie string, now time.Time) error {
+	return s.db.queries.RecordSeen(ctx, gen.RecordSeenParams{
+		Digest: sessions.Digest(cookie), Now: timestamp(now), Due: timestamp(now.Add(-sessions.SeenInterval)),
+	})
 }
 
 // Create records a new session under the digest of its cookie's value, which is never stored.
@@ -64,6 +79,12 @@ func (a Attempts) Save(ctx context.Context, attempt sessions.Attempt, cookie str
 	})
 }
 
+// DeleteExpired removes the attempts that can no longer be completed at now.
+func (a Attempts) DeleteExpired(ctx context.Context, now time.Time) error {
+	_, err := a.db.queries.DeleteExpiredAttempts(ctx, timestamp(now))
+	return err
+}
+
 // Take removes and returns the attempt of the state and the browser's cookie, or signin.ErrFailed.
 func (a Attempts) Take(ctx context.Context, state, cookie string) (sessions.Attempt, error) {
 	row, err := a.db.queries.TakeSignInAttempt(ctx, gen.TakeSignInAttemptParams{
@@ -78,66 +99,22 @@ func (a Attempts) Take(ctx context.Context, state, cookie string) (sessions.Atte
 	return sessions.Attempt{State: state, Verifier: row.Verifier, Nonce: row.Nonce, ReturnPath: row.ReturnPath, ExpiresAt: row.ExpiresAt.Time}, nil
 }
 
-// Principals is the store of principals and their links to subjects.
+// Principals is the store of principals.
 type Principals struct{ db *Database }
 
 // Principals returns the store of principals.
 func (d *Database) Principals() Principals { return Principals{db: d} }
 
-// ForSubject returns the principal of subject with its name and address refreshed from first, or
-// creates first with its link to subject at the subject's first sign-in, in one transaction. When two
-// first sign-ins race, the link's uniqueness lets one create the principal, and the other one finds it.
-func (p Principals) ForSubject(ctx context.Context, subject principals.Subject, first principals.Principal) (principals.Principal, error) {
-	id, err := p.linked(ctx, subject)
-	if err != nil {
-		return principals.Principal{}, err
-	}
-	if id == "" {
-		created, err := p.create(ctx, subject, first)
-		if err != nil || created {
-			return first, err
-		}
-		// Another sign-in of the subject linked its principal first.
-		if id, err = p.linked(ctx, subject); err != nil {
-			return principals.Principal{}, err
-		}
-	}
-	row, err := p.db.queries.RefreshPrincipal(ctx, gen.RefreshPrincipalParams{ID: id, Name: text(first.Name), Address: text(first.Address)})
-	if err != nil {
-		return principals.Principal{}, err
-	}
-	return principal(row), nil
-}
-
-// linked is the identifier of the principal that subject is linked to, or "" when it has none.
-func (p Principals) linked(ctx context.Context, subject principals.Subject) (string, error) {
-	row, err := p.db.queries.FindPrincipalBySubject(ctx, gen.FindPrincipalBySubjectParams{Issuer: subject.Issuer, Subject: subject.Subject})
+// Find returns the principal that id names, and false when there is none.
+func (p Principals) Find(ctx context.Context, id string) (principals.Principal, bool, error) {
+	row, err := p.db.queries.FindPrincipal(ctx, id)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return "", nil
+		return principals.Principal{}, false, nil
 	}
-	return row.ID, err
-}
-
-// create creates first and its link to subject in one transaction, and reports false without creating
-// anything when another sign-in linked the subject first.
-func (p Principals) create(ctx context.Context, subject principals.Subject, first principals.Principal) (bool, error) {
-	tx, err := p.db.pool.Begin(ctx)
 	if err != nil {
-		return false, err
+		return principals.Principal{}, false, err
 	}
-	defer func() { _ = tx.Rollback(ctx) }()
-	queries := p.db.queries.WithTx(tx)
-	if err := queries.InsertPrincipal(ctx, gen.InsertPrincipalParams{
-		ID: first.ID, State: string(first.State), AuthorityVersion: first.AuthorityVersion, Revision: first.Revision,
-		Name: text(first.Name), Address: text(first.Address), LimitKey: first.LimitKey,
-	}); err != nil {
-		return false, err
-	}
-	linked, err := queries.InsertSubjectLink(ctx, gen.InsertSubjectLinkParams{Issuer: subject.Issuer, Subject: subject.Subject, PrincipalID: first.ID})
-	if err != nil || linked == 0 {
-		return false, err
-	}
-	return true, tx.Commit(ctx)
+	return principal(row), true, nil
 }
 
 func principal(row gen.Principal) principals.Principal {

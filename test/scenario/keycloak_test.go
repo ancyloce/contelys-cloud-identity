@@ -33,14 +33,18 @@ import (
 // The application realm as realm/realm.yaml defines it, and what the scenarios give the play as an
 // installation would.
 const (
-	realmName            = "contelys"
-	identityClientID     = "identity"
-	adminClientID        = "identity-admin"
-	loginTheme           = "contelys"
-	passwordList         = "common-passwords.txt"
-	applicationOrigin    = "https://app.example.test"
-	callbackURL          = applicationOrigin + "/api/identity/v1/session/callback"
-	backChannelLogoutURL = "https://edge:9444/identity/internal/v1/back-channel-logout"
+	realmName         = "contelys"
+	identityClientID  = "identity"
+	adminClientID     = "identity-admin"
+	loginTheme        = "contelys"
+	passwordList      = "common-passwords.txt"
+	applicationOrigin = "https://app.example.test"
+	callbackURL       = applicationOrigin + "/api/identity/v1/session/callback"
+	// backChannelLogoutURL is where Keycloak sends its logout tokens. An installation gives Identity's
+	// operation on Edge's internal listener (design section 12). The scenarios have no Edge, so
+	// Keycloak calls the instance that runs, at its alias identity, as the internal listener would
+	// route the call there.
+	backChannelLogoutURL = "https://" + identityName + ":8443/internal/v1/back-channel-logout"
 	// adminAPI is the path of the application realm in Keycloak's Admin API.
 	adminAPI = "/admin/realms/" + realmName
 	// keycloakName is the name that Keycloak's certificate carries, and its alias on the run's network.
@@ -125,7 +129,7 @@ func launchKeycloak(t *testing.T) (*keycloak, error) {
 	if err := os.MkdirAll(filepath.Join(dir, "tls"), 0o755); err != nil {
 		return nil, err
 	}
-	for name, content := range map[string][]byte{"tls/keycloak.crt": certificate, "tls/keycloak.key": key} {
+	for name, content := range map[string][]byte{"tls/keycloak.crt": certificate, "tls/keycloak.key": key, "tls/ca.crt": ca.PEM} {
 		if err := writeReadable(filepath.Join(dir, name), content); err != nil {
 			return nil, err
 		}
@@ -163,6 +167,9 @@ func launchKeycloak(t *testing.T) (*keycloak, error) {
 				"--http-enabled=false",
 				"--https-certificate-file=" + tlsDir + "/keycloak.crt",
 				"--https-certificate-key-file=" + tlsDir + "/keycloak.key",
+				// Keycloak trusts the installation's certificate authority for its back-channel
+				// logout calls (design section 12).
+				"--truststore-paths=" + tlsDir + "/ca.crt",
 			},
 			HostConfigModifier: func(hc *container.HostConfig) {
 				hc.Binds = append(hc.Binds,
@@ -449,11 +456,28 @@ func (k *keycloak) authorize(t *testing.T, location, address, password string) *
 	return callback
 }
 
+// callback is the callback to Identity that answer, Keycloak's last answer to a browser, redirects to.
+func callback(t *testing.T, answer *http.Response, page string) *url.URL {
+	t.Helper()
+	returned, err := url.Parse(answer.Header.Get("Location"))
+	if answer.StatusCode != http.StatusFound || err != nil || returned.Scheme+"://"+returned.Host+returned.Path != callbackURL {
+		t.Fatalf("Keycloak answered %d, Location %q, %s; want a redirect to %s",
+			answer.StatusCode, answer.Header.Get("Location"), page, callbackURL)
+	}
+	return returned
+}
+
 // signInAt opens location, Keycloak's authorization endpoint, in a new browser and submits address and
 // password on Keycloak's sign-in page, and returns Keycloak's answer to the form.
 func (k *keycloak) signInAt(t *testing.T, location, address, password string) (*http.Response, string) {
 	t.Helper()
-	browser := k.browser(t)
+	return k.signInWith(t, k.browser(t), location, address, password)
+}
+
+// signInWith signs address in as signInAt does, in browser, which keeps Keycloak's cookies of the
+// login session for the browser's next authorization.
+func (k *keycloak) signInWith(t *testing.T, browser *http.Client, location, address, password string) (*http.Response, string) {
+	t.Helper()
 	answer, page := browse(t, browser, http.MethodGet, location, nil)
 	if answer.StatusCode != http.StatusOK {
 		t.Fatalf("GET %s answered %d %s", location, answer.StatusCode, page)
