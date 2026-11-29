@@ -58,6 +58,19 @@ func (q *Queries) EndPrincipalSessions(ctx context.Context, arg EndPrincipalSess
 	return items, nil
 }
 
+const erasureRecorded = `-- name: ErasureRecorded :one
+SELECT EXISTS (SELECT 1 FROM operation WHERE principal_id = $1 AND kind = 'erase')
+`
+
+// Whether an erasure of the principal is recorded, which refuses an enable and a second erasure
+// (design section 07). The principal's lock keeps another operation from being recorded meanwhile.
+func (q *Queries) ErasureRecorded(ctx context.Context, principalID string) (bool, error) {
+	row := q.db.QueryRow(ctx, erasureRecorded, principalID)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
+}
+
 const findOperation = `-- name: FindOperation :one
 SELECT id, kind, principal_id, operator, reason, state, started_at
 FROM operation
@@ -274,8 +287,7 @@ func (q *Queries) LockOperation(ctx context.Context, id string) (LockOperationRo
 }
 
 const lockPrincipal = `-- name: LockPrincipal :one
-SELECT p.id, p.state, p.authority_version, p.revision, p.name, p.address, p.limit_key,
-       EXISTS (SELECT 1 FROM operation o WHERE o.principal_id = p.id AND o.kind = 'erase') AS erasing
+SELECT p.id, p.state, p.authority_version, p.revision, p.name, p.address, p.limit_key
 FROM principal p
 WHERE p.id = $1
 FOR UPDATE OF p
@@ -283,11 +295,10 @@ FOR UPDATE OF p
 
 type LockPrincipalRow struct {
 	Principal Principal
-	Erasing   bool
 }
 
 // The principal of an operation, locked until the transaction ends, so that its changes of state and
-// its events follow one another, and whether its erasure is recorded.
+// its events follow one another.
 func (q *Queries) LockPrincipal(ctx context.Context, id string) (LockPrincipalRow, error) {
 	row := q.db.QueryRow(ctx, lockPrincipal, id)
 	var i LockPrincipalRow
@@ -299,7 +310,6 @@ func (q *Queries) LockPrincipal(ctx context.Context, id string) (LockPrincipalRo
 		&i.Principal.Name,
 		&i.Principal.Address,
 		&i.Principal.LimitKey,
-		&i.Erasing,
 	)
 	return i, err
 }

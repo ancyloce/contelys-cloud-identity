@@ -83,7 +83,6 @@ func (r Reader) Read(ctx context.Context) ([]principals.Event, error) {
 		partition int32
 		offset    int64
 		event     principals.Event
-		known     bool
 	}
 	var read []placed
 	for len(remaining) > 0 {
@@ -108,11 +107,11 @@ func (r Reader) Read(ctx context.Context) ([]principals.Event, error) {
 			if !reading || record.Offset >= end {
 				return
 			}
-			event, known, err := decode(record)
+			event, err := decode(record)
 			if err != nil && decodeErr == nil {
 				decodeErr = fmt.Errorf("the record at offset %d of partition %d: %w", record.Offset, record.Partition, err)
 			}
-			read = append(read, placed{partition: record.Partition, offset: record.Offset, event: event, known: known})
+			read = append(read, placed{partition: record.Partition, offset: record.Offset, event: event})
 			if record.Offset+1 >= end {
 				delete(remaining, record.Partition)
 			}
@@ -126,9 +125,7 @@ func (r Reader) Read(ctx context.Context) ([]principals.Event, error) {
 	})
 	events := make([]principals.Event, 0, len(read))
 	for _, p := range read {
-		if p.known {
-			events = append(events, p.event)
-		}
+		events = append(events, p.event)
 	}
 	return events, nil
 }
@@ -208,46 +205,34 @@ func offsets(ctx context.Context, client *kgo.Client, partitions []int32, timest
 	return found, nil
 }
 
-// decode reads one record of the family back into its event, by the message that its ce_type names.
-// It reports false for a type that this version of Identity does not know, which a later version may
-// add (ADR 0038).
-func decode(record *kgo.Record) (principals.Event, bool, error) {
-	var kind string
+// decode reads one record of the family back into its event, by the message that its ce_type names. A
+// type that this version of Identity does not know, which a later version may add (ADR 0038), gives an
+// event of the kind Unknown: every message of the family carries the principal, the authority version
+// and the revision under the same numbers, so they are read through PrincipalRegistered, which holds
+// those three fields alone.
+func decode(record *kgo.Record) (principals.Event, error) {
+	var name string
 	for _, header := range record.Headers {
 		if header.Key == "ce_type" {
-			kind = string(header.Value)
+			name = string(header.Value)
 		}
 	}
-	var message interface {
-		proto.Message
-		GetPrincipalId() string
-		GetAuthorityVersion() int64
-		GetRevision() int64
+	event := principals.Event{Kind: principals.Unknown}
+	var read message = &gen.PrincipalRegistered{}
+	for kind, build := range family {
+		if empty := build(principals.Event{}); string(proto.MessageName(empty)) == name {
+			event.Kind, read = kind, empty
+		}
 	}
-	var event principals.Event
-	switch kind {
-	case string(proto.MessageName(&gen.PrincipalRegistered{})):
-		message, event.Kind = &gen.PrincipalRegistered{}, principals.Registered
-	case string(proto.MessageName(&gen.SessionEnded{})):
-		message, event.Kind = &gen.SessionEnded{}, principals.SessionEnded
-	case string(proto.MessageName(&gen.PrincipalDisabled{})):
-		message, event.Kind = &gen.PrincipalDisabled{}, principals.PrincipalDisabled
-	case string(proto.MessageName(&gen.PrincipalEnabled{})):
-		message, event.Kind = &gen.PrincipalEnabled{}, principals.PrincipalEnabled
-	case string(proto.MessageName(&gen.PrincipalErased{})):
-		message, event.Kind = &gen.PrincipalErased{}, principals.PrincipalErased
-	default:
-		return principals.Event{}, false, nil
+	if err := proto.Unmarshal(record.Value, read); err != nil {
+		return principals.Event{}, err
 	}
-	if err := proto.Unmarshal(record.Value, message); err != nil {
-		return principals.Event{}, false, err
-	}
-	event.Principal, event.AuthorityVersion, event.Revision = message.GetPrincipalId(), message.GetAuthorityVersion(), message.GetRevision()
-	if ended, ok := message.(*gen.SessionEnded); ok {
+	event.Principal, event.AuthorityVersion, event.Revision = read.GetPrincipalId(), read.GetAuthorityVersion(), read.GetRevision()
+	if ended, ok := read.(*gen.SessionEnded); ok {
 		event.Session = ended.GetSessionId()
 	}
 	if event.Principal == "" || event.Revision < 1 {
-		return principals.Event{}, false, fmt.Errorf("a %s without its principal or its revision", kind)
+		return principals.Event{}, fmt.Errorf("a %s without its principal or its revision", name)
 	}
-	return event, true, nil
+	return event, nil
 }

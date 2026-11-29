@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/riverqueue/river"
 
 	"github.com/ancyloce/contelys-cloud-libs-service/outbox"
@@ -22,8 +23,31 @@ import (
 // Jobs inserts Identity's jobs into River's tables, in the caller's transaction.
 type Jobs = *river.Client[pgx.Tx]
 
-// atomically runs work in one transaction of the database, and commits it when work returns nil.
+// deadlockDetected is PostgreSQL's code of a transaction that it aborted to break a deadlock, and
+// deadlockAttempts how often such a transaction runs at most.
+const (
+	deadlockDetected = "40P01"
+	deadlockAttempts = 3
+)
+
+// atomically runs work in one transaction of the database, and commits it when work returns nil. A
+// transaction that PostgreSQL aborts to break a deadlock has changed nothing, and the transaction that
+// it waited for has gone on, so work runs again in a new transaction, at most deadlockAttempts times.
+// Two of Identity's transactions can wait for each other: the ending of a session locks the session
+// and then its principal, and an operation on a principal locks the principal and then its sessions
+// (design section 07).
 func (d *Database) atomically(ctx context.Context, work func(pgx.Tx, *gen.Queries) error) error {
+	for attempt := 1; ; attempt++ {
+		err := d.once(ctx, work)
+		var failure *pgconn.PgError
+		if attempt == deadlockAttempts || !errors.As(err, &failure) || failure.Code != deadlockDetected {
+			return err
+		}
+	}
+}
+
+// once runs work in one transaction of the database, and commits it when work returns nil.
+func (d *Database) once(ctx context.Context, work func(pgx.Tx, *gen.Queries) error) error {
 	tx, err := d.pool.Begin(ctx)
 	if err != nil {
 		return err

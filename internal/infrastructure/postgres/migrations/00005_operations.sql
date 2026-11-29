@@ -1,9 +1,9 @@
 -- The operations on a whole principal, their steps and the audit records (design sections 07 and 08):
 -- a disable, an enable or an erasure that an operator command records (Identity ADR 0007), with one
--- step for each command to Keycloak and one for each registered domain service that must acknowledge
--- the principal's minimum authority version (ADR 0050). An operation is in progress or succeeded, and a
--- step is pending or done. The audit record is written in the transaction of the decision. A
--- revocation ends every session of its principal, which the last index finds.
+-- step for the principal's account at Keycloak and one for each registered domain service that must
+-- acknowledge the principal's minimum authority version (ADR 0050). An operation is in progress or
+-- succeeded, and a step is pending or done. The audit record is written in the transaction of the
+-- decision. A revocation ends every session of its principal, which the last index finds.
 
 -- +goose Up
 CREATE TABLE operation (
@@ -22,7 +22,7 @@ CREATE INDEX operation_in_progress ON operation (started_at) WHERE state = 'in_p
 
 CREATE TABLE operation_step (
     operation_id text        NOT NULL REFERENCES operation (id),
-    -- keycloak, with the command as its target, or minimum, with the registered domain service's slug.
+    -- keycloak, with account as its target, or minimum, with the registered domain service's slug.
     kind         text        NOT NULL CHECK (kind IN ('keycloak', 'minimum')),
     target       text        NOT NULL,
     state        text        NOT NULL CHECK (state IN ('pending', 'done')),

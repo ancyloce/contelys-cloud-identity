@@ -169,23 +169,43 @@ const pageSize = 100
 // before createdBefore, page by page.
 func (a *Admin) UnverifiedAccounts(ctx context.Context, createdBefore time.Time) ([]registration.Account, error) {
 	var old []registration.Account
-	for first := 0; ; first += pageSize {
-		var page []account
-		query := url.Values{"emailVerified": {"false"}, "briefRepresentation": {"true"}, "first": {fmt.Sprint(first)}, "max": {fmt.Sprint(pageSize)}}
-		status, _, err := a.call(ctx, http.MethodGet, "/users?"+query.Encode(), nil, &page)
-		if err != nil {
-			return nil, err
-		}
-		if err := expect(status, "list the unverified accounts", http.StatusOK); err != nil {
-			return nil, err
-		}
+	err := a.pages(ctx, url.Values{"emailVerified": {"false"}}, "list the unverified accounts", func(page []account) error {
 		for _, p := range page {
 			if r := p.registration(); !r.Verified && r.Created.Before(createdBefore) {
 				old = append(old, r)
 			}
 		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return old, nil
+}
+
+// pages calls each with the realm's accounts that filter selects, in their brief representation, page
+// by page, until each returns an error or the realm has no more. action names the listing for an
+// answer that is not 200.
+func (a *Admin) pages(ctx context.Context, filter url.Values, action string, each func([]account) error) error {
+	query := url.Values{"briefRepresentation": {"true"}, "max": {fmt.Sprint(pageSize)}}
+	for name, values := range filter {
+		query[name] = values
+	}
+	for first := 0; ; first += pageSize {
+		var page []account
+		query.Set("first", fmt.Sprint(first))
+		status, _, err := a.call(ctx, http.MethodGet, "/users?"+query.Encode(), nil, &page)
+		if err != nil {
+			return err
+		}
+		if err := expect(status, action, http.StatusOK); err != nil {
+			return err
+		}
+		if err := each(page); err != nil {
+			return err
+		}
 		if len(page) < pageSize {
-			return old, nil
+			return nil
 		}
 	}
 }
@@ -260,27 +280,13 @@ func (a *Admin) LoginSessions(ctx context.Context, id string) (int, error) {
 // Accounts calls each with the realm's accounts, page by page, until each returns an error or the
 // realm has no more.
 func (a *Admin) Accounts(ctx context.Context, each func([]revocation.Account) error) error {
-	for first := 0; ; first += pageSize {
-		var page []account
-		query := url.Values{"briefRepresentation": {"true"}, "first": {fmt.Sprint(first)}, "max": {fmt.Sprint(pageSize)}}
-		status, _, err := a.call(ctx, http.MethodGet, "/users?"+query.Encode(), nil, &page)
-		if err != nil {
-			return err
-		}
-		if err := expect(status, "list the accounts", http.StatusOK); err != nil {
-			return err
-		}
+	return a.pages(ctx, nil, "list the accounts", func(page []account) error {
 		accounts := make([]revocation.Account, 0, len(page))
 		for _, p := range page {
 			accounts = append(accounts, revocation.Account{ID: p.ID, Enabled: p.Enabled})
 		}
-		if err := each(accounts); err != nil {
-			return err
-		}
-		if len(page) < pageSize {
-			return nil
-		}
-	}
+		return each(accounts)
+	})
 }
 
 // call sends one request to the Admin API with the service account's token, with body as JSON when

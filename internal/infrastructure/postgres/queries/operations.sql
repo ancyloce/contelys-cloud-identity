@@ -1,11 +1,15 @@
 -- name: LockPrincipal :one
 -- The principal of an operation, locked until the transaction ends, so that its changes of state and
--- its events follow one another, and whether its erasure is recorded.
-SELECT sqlc.embed(p),
-       EXISTS (SELECT 1 FROM operation o WHERE o.principal_id = p.id AND o.kind = 'erase') AS erasing
+-- its events follow one another.
+SELECT sqlc.embed(p)
 FROM principal p
 WHERE p.id = @id
 FOR UPDATE OF p;
+
+-- name: ErasureRecorded :one
+-- Whether an erasure of the principal is recorded, which refuses an enable and a second erasure
+-- (design section 07). The principal's lock keeps another operation from being recorded meanwhile.
+SELECT EXISTS (SELECT 1 FROM operation WHERE principal_id = @principal_id AND kind = 'erase');
 
 -- name: SavePrincipal :exec
 -- The authority version only rises (design section 08).

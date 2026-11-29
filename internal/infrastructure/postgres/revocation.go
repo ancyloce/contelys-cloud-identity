@@ -38,16 +38,21 @@ func (r Revocation) Atomically(ctx context.Context, work func(revocation.Tx) err
 // revocationTx is the store of the operations inside one transaction.
 type revocationTx struct{ transaction }
 
-// Lock locks the principal's row and returns it with whether its erasure is recorded.
-func (t revocationTx) Lock(ctx context.Context, id string) (principals.Principal, bool, bool, error) {
+// Lock locks the principal's row and returns it.
+func (t revocationTx) Lock(ctx context.Context, id string) (principals.Principal, bool, error) {
 	row, err := t.queries.LockPrincipal(ctx, id)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return principals.Principal{}, false, false, nil
+		return principals.Principal{}, false, nil
 	}
 	if err != nil {
-		return principals.Principal{}, false, false, err
+		return principals.Principal{}, false, err
 	}
-	return principal(row.Principal), row.Erasing, true, nil
+	return principal(row.Principal), true, nil
+}
+
+// Erasing reports whether an erasure of principal is recorded.
+func (t revocationTx) Erasing(ctx context.Context, principal string) (bool, error) {
+	return t.queries.ErasureRecorded(ctx, principal)
 }
 
 // Save writes the principal's state, authority version, name and address; an empty name or address is
@@ -134,7 +139,7 @@ func (r Revocation) Operation(ctx context.Context, id string) (revocation.Progre
 	if err != nil {
 		return revocation.Progress{}, false, false, err
 	}
-	return revocation.Progress{Operation: operation(gen.LockOperationRow(row)), Pending: pending}, row.State == inProgress, true, nil
+	return revocation.Progress{Operation: operation(gen.LockOperationRow(row)), Pending: pending}, operations.State(row.State) == operations.InProgress, true, nil
 }
 
 // Principal returns the principal that id names and its account at Keycloak, the subject of its link
@@ -179,9 +184,6 @@ func (r Revocation) Linked(ctx context.Context, issuer string, accounts []string
 	return linked, nil
 }
 
-// inProgress is the state of an operation in progress.
-const inProgress = "in_progress"
-
 // LockOperation locks the operation that id names, and reports whether it is in progress.
 func (t revocationTx) LockOperation(ctx context.Context, id string) (operations.Operation, bool, error) {
 	row, err := t.queries.LockOperation(ctx, id)
@@ -191,7 +193,7 @@ func (t revocationTx) LockOperation(ctx context.Context, id string) (operations.
 	if err != nil {
 		return operations.Operation{}, false, err
 	}
-	return operation(row), row.State == inProgress, nil
+	return operation(row), operations.State(row.State) == operations.InProgress, nil
 }
 
 // Done marks the operation's step done, with the acknowledged minimum of a minimum step.
