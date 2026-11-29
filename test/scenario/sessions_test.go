@@ -5,7 +5,9 @@ package scenario
 import (
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"net/http"
 	"net/url"
 	"slices"
@@ -160,6 +162,47 @@ func TestKeycloaksBackChannelLogoutEndsTheMatchingSessions(t *testing.T) {
 	}
 }
 
+// A logout token that the realm signs is refused, and ends nothing, when it carries no expiry or one
+// that has passed: section 2.6 of OpenID Connect Back-Channel Logout 1.0 validates its exp as an ID
+// token's, where exp is required. The same token with a valid expiry ends the session. The scenario
+// gives the realm a passive key of its own, which the realm publishes in its key set but never signs
+// with, and signs the tokens with that key, so that their claims are the scenario's. The key exists
+// before the sign-in, so Identity holds it when the tokens arrive.
+func TestALogoutTokenWithoutAValidExpiryEndsNothing(t *testing.T) {
+	k, instance := signInEnvironment(t)
+	key, kid := k.passiveKey(t)
+	address, password := k.person(t)
+	browser := k.browser(t)
+	started := instance.startSignIn(t, "/")
+	answer, page := k.signInWith(t, browser, started.location, address, password)
+	completed := instance.complete(t, callback(t, answer, page), started.cookie.Value)
+	if completed.session == nil {
+		t.Fatalf("the sign-in answered %d %s", completed.answer.StatusCode, completed.body)
+	}
+	loginSession := k.loginSessions(t, k.accountID(t, address))[0]
+
+	for _, c := range []struct {
+		name   string
+		expiry *time.Time
+	}{
+		{"without an expiry", nil},
+		{"whose expiry has passed", new(time.Now().Add(-2 * time.Minute))},
+	} {
+		answer, body := instance.logout(t, realmLogoutToken(t, key, kid, loginSession, c.expiry))
+		if answer.StatusCode != http.StatusBadRequest || problemCode(body) != "invalid_logout_token" {
+			t.Errorf("a logout token of the realm %s answered %d %s, want 400 invalid_logout_token", c.name, answer.StatusCode, body)
+		}
+		_, admitted, admittedBody := instance.authenticate(t, completed.session.Value)
+		expectAdmitted(t, "the session after a logout token "+c.name, admitted, admittedBody)
+	}
+
+	if answer, body := instance.logout(t, realmLogoutToken(t, key, kid, loginSession, new(time.Now().Add(time.Minute)))); answer.StatusCode != http.StatusOK {
+		t.Fatalf("a logout token of the realm with a valid expiry answered %d %s, want 200", answer.StatusCode, body)
+	}
+	_, refused, refusal := instance.authenticate(t, completed.session.Value)
+	expectRefused(t, "the session after a valid logout token", refused, refusal, http.StatusUnauthorized, "session_required")
+}
+
 // A session that passes its idle limit is refused at once, and the periodic job then ends it and
 // publishes SessionEnded (design section 04).
 func TestASessionPastItsLimitEndsWithAnEvent(t *testing.T) {
@@ -230,6 +273,86 @@ func (i *identity) internalToken(t *testing.T, cookie string) string {
 	token, found := strings.CutPrefix(answer.Header.Get("Authorization"), "Bearer ")
 	if answer.StatusCode != http.StatusOK || !found {
 		t.Fatalf("the admission answered %d %s", answer.StatusCode, body)
+	}
+	return token
+}
+
+// logout sends a back-channel logout with token, as Keycloak does through Edge's internal listener.
+func (i *identity) logout(t *testing.T, token string) (*http.Response, []byte) {
+	t.Helper()
+	return i.send(t, http.MethodPost, backChannelLogoutPath,
+		http.Header{"Content-Type": {"application/x-www-form-urlencoded"}}, []byte(url.Values{"logout_token": {token}}.Encode()))
+}
+
+// passiveKey gives the realm an RSA key of the scenario's own, passive, so that the realm publishes it
+// in its key set and never signs with it, and returns the key with its key ID. The key is removed when
+// the scenario ends.
+func (k *keycloak) passiveKey(t *testing.T) (*rsa.PrivateKey, string) {
+	t.Helper()
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var realm struct{ ID string }
+	k.admin(t, "", &realm)
+	name := "scenario-" + strings.ToLower(rand.Text())
+	status, body := k.do(t, http.MethodPost, adminAPI+"/components", k.adminToken(t), map[string]any{
+		"name": name, "providerId": "rsa", "providerType": "org.keycloak.keys.KeyProvider", "parentId": realm.ID,
+		"config": map[string][]string{
+			"priority": {"0"}, "enabled": {"true"}, "active": {"false"}, "algorithm": {"RS256"},
+			"privateKey": {string(pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)}))},
+		},
+	})
+	if status != http.StatusCreated {
+		t.Fatalf("adding a key to the realm answered %d %s", status, body)
+	}
+	var components []struct{ ID, Name string }
+	k.admin(t, "/components?type=org.keycloak.keys.KeyProvider", &components)
+	component := ""
+	for _, c := range components {
+		if c.Name == name {
+			component = c.ID
+		}
+	}
+	t.Cleanup(func() { k.do(t, http.MethodDelete, adminAPI+"/components/"+component, k.adminToken(t), nil) })
+	var keys struct {
+		Keys []struct{ Kid, ProviderID, Status string }
+	}
+	k.admin(t, "/keys", &keys)
+	for _, found := range keys.Keys {
+		if found.ProviderID == component {
+			if found.Status != "PASSIVE" {
+				t.Fatalf("the realm holds the scenario's key as %s, want PASSIVE", found.Status)
+			}
+			return key, found.Kid
+		}
+	}
+	t.Fatalf("the realm lists no key of the component %s: %+v", component, keys.Keys)
+	return nil, ""
+}
+
+// realmLogoutToken is a logout token for loginSession as Keycloak's back-channel logout carries one,
+// signed with key under kid, with expiry as its exp, or no exp when expiry is nil.
+func realmLogoutToken(t *testing.T, key *rsa.PrivateKey, kid, loginSession string, expiry *time.Time) string {
+	t.Helper()
+	signer, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.RS256, Key: jose.JSONWebKey{Key: key, KeyID: kid}},
+		(&jose.SignerOptions{}).WithType("logout+jwt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	claims := jwt.Claims{
+		Issuer: "https://" + authenticationHostname + "/realms/" + realmName, Audience: jwt.Audience{identityClientID},
+		IssuedAt: jwt.NewNumericDate(time.Now()), ID: rand.Text(),
+	}
+	if expiry != nil {
+		claims.Expiry = jwt.NewNumericDate(*expiry)
+	}
+	token, err := jwt.Signed(signer).Claims(claims).Claims(map[string]any{
+		"sid":    loginSession,
+		"events": map[string]any{"http://schemas.openid.net/event/backchannel-logout": map[string]any{}},
+	}).Serialize()
+	if err != nil {
+		t.Fatal(err)
 	}
 	return token
 }
