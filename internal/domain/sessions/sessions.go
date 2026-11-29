@@ -25,6 +25,28 @@ func Digest(secret string) []byte {
 	return sum[:]
 }
 
+// EndCause is why a session ended, which its record keeps (design section 08).
+type EndCause string
+
+// The causes of a session's end (design section 04). The revocation of a whole principal adds its own
+// with T17.
+const (
+	SignedOut           EndCause = "sign_out"
+	LoggedOutAtKeycloak EndCause = "back_channel_logout"
+	PastItsLimit        EndCause = "limit"
+)
+
+// The limits of a session (design section 04). Both are provisional values.
+const (
+	// IdleLimit ends a session after that long without a request.
+	IdleLimit = time.Hour
+	// AbsoluteLimit ends a session that long after its sign-in in any case.
+	AbsoluteLimit = 12 * time.Hour
+	// SeenInterval is the shortest time between two writes of the time a session was last seen, so
+	// that admission writes at most once in that time for a session in use.
+	SeenInterval = 5 * time.Minute
+)
+
 // Session is one browser's session of a principal.
 type Session struct {
 	// ID travels in the internal token as its sid. It is not the cookie's value.
@@ -33,11 +55,50 @@ type Session struct {
 	// LoginSession is Keycloak's login-session identifier, the sid of its ID token.
 	LoginSession string
 	SignedInAt   time.Time
+	// LastSeenAt is the time of the request that admission last recorded.
+	LastSeenAt time.Time
 }
 
 // New returns the session that a sign-in of principal at now starts.
 func New(principal, loginSession string, now time.Time) Session {
-	return Session{ID: rand.Text(), Principal: principal, LoginSession: loginSession, SignedInAt: now}
+	return Session{ID: rand.Text(), Principal: principal, LoginSession: loginSession, SignedInAt: now, LastSeenAt: now}
+}
+
+// Overdue reports whether the session has passed its idle limit or its absolute limit at now, so that
+// it must end.
+func (s Session) Overdue(now time.Time) bool {
+	return !now.Before(s.LastSeenAt.Add(IdleLimit)) || !now.Before(s.SignedInAt.Add(AbsoluteLimit))
+}
+
+// SeenDue reports whether a request at now must record that the session was seen, because the last
+// record is at least SeenInterval old.
+func (s Session) SeenDue(now time.Time) bool {
+	return !now.Before(s.LastSeenAt.Add(SeenInterval))
+}
+
+// OverdueCutoffs are the times before which a session's last request, or its sign-in, makes it
+// overdue at now, as a query of all sessions compares them.
+func OverdueCutoffs(now time.Time) (lastSeen, signedIn time.Time) {
+	return now.Add(-IdleLimit), now.Add(-AbsoluteLimit)
+}
+
+// CrossSite reports whether a request breaks the cross-site rule (design section 04, ADR 0051): it
+// carries an Origin that is not applicationOrigin, or it has an unsafe method and no Origin. A nil
+// origin is a request without the header. A WebSocket handshake always carries one.
+func CrossSite(origin *string, method, applicationOrigin string) bool {
+	if origin == nil {
+		return !safe(method)
+	}
+	return *origin != applicationOrigin
+}
+
+// safe reports whether method is safe in the sense of RFC 9110, section 9.2.1.
+func safe(method string) bool {
+	switch method {
+	case "GET", "HEAD", "OPTIONS", "TRACE":
+		return true
+	}
+	return false
 }
 
 // AttemptLifetime is how long a sign-in attempt can be completed.
