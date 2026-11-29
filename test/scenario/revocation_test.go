@@ -96,6 +96,98 @@ func TestAnOperatorDisablesAPrincipalAndAdmissionRefusesItAtOnce(t *testing.T) {
 	}
 }
 
+// A disabled principal cannot sign in again, whatever Keycloak says. The disable's own Keycloak step
+// disables the account, so the scenario enables it again behind Identity's back, as it is before that
+// step has run: Keycloak then lets the person through, and Identity's callback answers 403
+// principal_not_active and sets no session cookie (design sections 04 and 07).
+func TestADisabledPrincipalCannotSignInAgainWhateverKeycloakSays(t *testing.T) {
+	k, instance := signInEnvironment(t)
+	registered.trust(t, instance)
+	browser := instance.signIn(t, k)
+	operation := instance.operate(t, "disable", browser.principal)
+	eventually(t, time.Minute, func() (bool, string) { return succeeded(instance, operation), "the disable has not succeeded" })
+	k.setEnabled(t, k.accountID(t, browser.address), true)
+
+	started := instance.startSignIn(t, "/")
+	completed := instance.complete(t, k.authorize(t, started.location, browser.address, browser.password), started.cookie.Value)
+
+	if completed.answer.StatusCode != http.StatusForbidden || problemCode(completed.body) != "principal_not_active" || completed.session != nil {
+		t.Errorf("the callback of the disabled principal's sign-in answered %d %s, with a session cookie %t, want 403 principal_not_active without one",
+			completed.answer.StatusCode, completed.body, completed.session != nil)
+	}
+	if state := instance.stateOf(t, browser.principal); state != "disabled" {
+		t.Errorf("after the refused sign-in a lookup answers the principal as %s, want disabled", state)
+	}
+}
+
+// A disable whose transaction PostgreSQL aborts to break a deadlock runs again and records the
+// operation. The ending of a session locks the session and then its principal, and a disable the
+// principal and then its sessions, so the two can wait for each other (design section 07). The scenario
+// stands in for an ending in progress: it holds the session's row, and once the disable waits for that
+// row it asks for the principal's, as a sign-out does. It looks for a deadlock later than the disable
+// does, so PostgreSQL aborts the disable.
+func TestADisableThatPostgreSQLAbortsToBreakADeadlockRunsAgain(t *testing.T) {
+	k := startKeycloak(t)
+	database := sharedPostgres.database(t)
+	instance := startSignedInIdentity(t, k, database.url)
+	browser := instance.signIn(t, k)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	connection, err := sharedPostgres.connect(ctx, database.name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer connection.Close(context.Background())
+	ending, err := connection.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ending.Rollback(context.Background()) }()
+	if _, err := ending.Exec(ctx, "SET LOCAL deadlock_timeout = '1min'"); err != nil {
+		t.Fatal(err)
+	}
+	if held, err := ending.Exec(ctx, "SELECT FROM session WHERE id = $1 FOR UPDATE", browser.session); err != nil || held.RowsAffected() != 1 {
+		t.Fatalf("the ending in progress holds %d sessions: %v", held.RowsAffected(), err)
+	}
+	crossed := make(chan error, 1)
+	go func() {
+		crossed <- func() error {
+			// The disable waits for the session's row once a transaction waits for this one.
+			for waiting := 0; waiting == 0; time.Sleep(50 * time.Millisecond) {
+				err := ending.QueryRow(ctx, `SELECT count(*) FROM pg_locks
+					WHERE locktype = 'transactionid' AND NOT granted AND transactionid = pg_current_xact_id()::xid`).Scan(&waiting)
+				if err != nil {
+					return err
+				}
+			}
+			if _, err := ending.Exec(ctx, "SELECT FROM principal WHERE id = $1 FOR UPDATE", browser.principal); err != nil {
+				return err
+			}
+			return ending.Rollback(ctx)
+		}()
+	}()
+
+	code, output := instance.command(t, "disable", browser.principal)
+
+	select {
+	case err := <-crossed:
+		if err != nil {
+			t.Fatalf("the ending in progress: %v", err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatalf("the ending in progress never got the principal's row, and identity disable exited %d with %q", code, output)
+	}
+	if code != 0 || !operationLine.MatchString(output) {
+		t.Fatalf("identity disable exited %d with %q, want 0 and the operation it recorded", code, output)
+	}
+	if _, answer, body := instance.authenticate(t, browser.cookie); answer.StatusCode != http.StatusUnauthorized {
+		t.Errorf("a request of the disabled principal's session answered %d %s, want 401", answer.StatusCode, body)
+	}
+	if state := instance.stateOf(t, browser.principal); state != "disabled" {
+		t.Errorf("a lookup answers the principal as %s, want disabled", state)
+	}
+}
+
 // operationLine is how an operator command reports the operation that it recorded.
 var operationLine = regexp.MustCompile(`recorded the operation ([A-Z0-9]+)`)
 
@@ -208,6 +300,9 @@ func TestADisableDuringAProtectedWriteCompletesOnlyAfterTheAcknowledgement(t *te
 		`"operation":"`+operation+`"`, `"service":"`+registeredSlug+`"`) {
 		t.Error("Identity logged no acknowledgement of the registered domain service")
 	}
+	if trace := registered.lastTraceparent(); !traceContext.MatchString(trace) {
+		t.Errorf("the installation carried the traceparent header %q, want its trace in W3C Trace Context (ADR 0026)", trace)
+	}
 	if err := registered.write(t, browser.principal, admitted); !errors.Is(err, barrier.ErrRevoked) {
 		t.Errorf("a protected write with the authority version %d after the disable gave %v, want the barrier's refusal", admitted, err)
 	}
@@ -296,6 +391,43 @@ func TestADisableStaysInProgressWhileARegisteredDomainServiceCannotBeReached(t *
 	})
 	if err := registered.write(t, browser.principal, admitted); !errors.Is(err, barrier.ErrRevoked) {
 		t.Errorf("a protected write with the authority version %d gave %v, want the barrier's refusal", admitted, err)
+	}
+}
+
+// A command to Keycloak that fails is repeated until reading Keycloak's state back confirms it
+// (Identity ADR 0003). While Keycloak cannot be reached, a disable still refuses the principal from its
+// commit, the job of its Keycloak step fails and runs again, and the operation stays in progress
+// although the registered domain service has acknowledged. Once Keycloak can be reached, the step
+// disables the account and signs it out, and the operation succeeds (design section 07).
+func TestACommandToKeycloakThatFailsIsRepeatedUntilKeycloakConfirmsIt(t *testing.T) {
+	k, instance := signInEnvironment(t)
+	registered.trust(t, instance)
+	browser := instance.signIn(t, k)
+	account := k.accountID(t, browser.address)
+	resume := pause(t, k.container.GetContainerID())
+
+	operation := instance.operate(t, "disable", browser.principal)
+
+	if _, answer, body := instance.authenticate(t, browser.cookie); answer.StatusCode != http.StatusUnauthorized {
+		t.Errorf("a request of the disabled principal's session answered %d %s, want 401", answer.StatusCode, body)
+	}
+	eventually(t, 2*time.Minute, func() (bool, string) {
+		failed := logged(instance.container, "Job errored; retrying", `"job_kind":"keycloak_commands"`)
+		acknowledged := logged(instance.container, `"msg":"a registered domain service acknowledged the minimum authority version"`, `"operation":"`+operation+`"`)
+		return failed && acknowledged, fmt.Sprintf("a command to Keycloak has failed %t, and the registered domain service has acknowledged %t", failed, acknowledged)
+	})
+	if succeeded(instance, operation) {
+		t.Fatal("the operation succeeded while Keycloak could not be reached")
+	}
+
+	resume()
+
+	eventually(t, 3*time.Minute, func() (bool, string) {
+		return succeeded(instance, operation), "the operation has not succeeded since Keycloak can be reached again"
+	})
+	if enabled, exists := k.accountState(t, account); !exists || enabled || len(k.loginSessions(t, account)) != 0 {
+		t.Errorf("the account exists %t and is enabled %t, with the login sessions %v, want it disabled and signed out",
+			exists, enabled, k.loginSessions(t, account))
 	}
 }
 

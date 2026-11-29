@@ -91,6 +91,87 @@ func TestARestoreToAPointBeforeADisableNeverReadmitsThePrincipal(t *testing.T) {
 	}
 }
 
+// A principal that was disabled and enabled again after the restore point is active when admission
+// reopens, and the disable that the reading re-applies still gets its minimum installed again: the
+// registered domain service, which the restore returned to a point before the disable, refuses a
+// protected write at the authority version that the principal held before it, and accepts one at the
+// raised version. The session that the disable ended stays ended (Identity ADR 0008, ADR 0050).
+func TestARestoreToAPointBeforeADisableAndAnEnableInstallsTheMinimumAgain(t *testing.T) {
+	k := startKeycloak(t)
+	database := sharedPostgres.database(t)
+	first := startSignedInIdentity(t, k, database.url)
+	browser := first.signIn(t, k)
+	admitted := first.admitted(t, browser.cookie).AuthorityVersion
+	first.stop(t)
+	restorePoint := database.snapshot(t)
+	first.restart(t)
+	// The restart gave the instance another port, at which the service reads its key set.
+	registered.trust(t, first)
+
+	disable := first.operate(t, "disable", browser.principal)
+	eventually(t, time.Minute, func() (bool, string) { return succeeded(first, disable), "the disable has not succeeded" })
+	enable := first.operate(t, "enable", browser.principal)
+	eventually(t, time.Minute, func() (bool, string) { return succeeded(first, enable), "the enable has not succeeded" })
+	eventsOf(t, browser.principal, 30*time.Second, func(events []published) bool { return len(ofType(events, principalEnabled)) == 1 })
+	first.stop(t)
+	// The restore returns the registered domain service to the same point. Keycloak's account is enabled
+	// at both points.
+	registered.forget(t, browser.principal)
+	if err := registered.write(t, browser.principal, admitted); err != nil {
+		t.Fatalf("the restored registered domain service refused a write of the principal: %v", err)
+	}
+
+	restored := startSignedInIdentity(t, k, restorePoint.url)
+	registered.trust(t, restored)
+
+	if state := restored.stateOf(t, browser.principal); state != "active" {
+		t.Errorf("a lookup answers the principal enabled after the restore point as %s, want active", state)
+	}
+	if _, answer, body := restored.authenticate(t, browser.cookie); answer.StatusCode != http.StatusUnauthorized {
+		t.Errorf("when admission reopened, the session that the disable ended answered %d %s, want 401", answer.StatusCode, body)
+	}
+	if !logged(restored.container, `"msg":"Identity's own topic is read"`, `"applied":3`, `"recorded":0`, `"operations":1`) {
+		t.Errorf("the reading did not report three applied events, no recorded principal and one operation:\n%s", lastLines(restored.container, 20))
+	}
+	eventually(t, 2*time.Minute, func() (bool, string) {
+		err := registered.write(t, browser.principal, admitted)
+		return errors.Is(err, barrier.ErrRevoked), fmt.Sprintf("a write with the authority version %d gave %v", admitted, err)
+	})
+	if err := registered.write(t, browser.principal, admitted+1); err != nil {
+		t.Errorf("a protected write with the raised authority version %d was refused: %v", admitted+1, err)
+	}
+}
+
+// A record of a type that this version of Identity does not know, which a later version of Identity
+// published, still raises the revision of its principal when the reading at start finds it, because
+// every message of the family carries the principal, the authority version and the revision under the
+// same numbers (the family's contract). It changes no state, and the principal's next event carries a
+// higher revision than the unknown one (design section 08).
+func TestARecordOfATypeThatThisVersionDoesNotKnowRaisesItsPrincipalsRevision(t *testing.T) {
+	k := startKeycloak(t)
+	database := sharedPostgres.database(t)
+	instance := startSignedInIdentity(t, k, database.url)
+	browser := instance.signIn(t, k)
+	before := eventsOf(t, browser.principal, 30*time.Second, func(events []published) bool { return len(ofType(events, principalRegistered)) == 1 })
+	instance.stop(t)
+	const later = 40
+	publishUnknown(t, browser.principal, before[0].AuthorityVersion, later)
+
+	instance.restart(t)
+
+	if !logged(instance.container, `"msg":"Identity's own topic is read"`, `"events":1`, `"applied":1`, `"recorded":0`, `"operations":0`) {
+		t.Errorf("the reading did not report one applied event and no operation:\n%s", lastLines(instance.container, 20))
+	}
+	if _, answer, body := instance.authenticate(t, browser.cookie); answer.StatusCode != http.StatusOK {
+		t.Errorf("after the reading the principal's session answered %d %s, want 200", answer.StatusCode, body)
+	}
+	instance.operate(t, "disable", browser.principal)
+	events := eventsOf(t, browser.principal, 30*time.Second, func(events []published) bool { return len(ofType(events, principalDisabled)) == 1 })
+	if disabled := ofType(events, principalDisabled)[0]; disabled.Revision <= later {
+		t.Errorf("the principal's next event carries the revision %d, want one above the unknown record's %d", disabled.Revision, later)
+	}
+}
+
 // An instance that starts while Kafka cannot be reached stays not ready, because without reading its
 // own topic it cannot know whether a restore left a revocation out, and the instances that already run
 // keep admitting, because admission does not need Kafka. Once Kafka can be reached, the instance reads
@@ -133,12 +214,19 @@ func startSignedInIdentityUnready(t *testing.T, k *keycloak, databaseURL string)
 // or the end of the scenario unpauses it.
 func pauseKafka(t *testing.T) func() {
 	t.Helper()
+	return pause(t, kafkaContainer.GetContainerID())
+}
+
+// pause pauses the container that id names, so that nothing can reach it, until the function that it
+// returns or the end of the scenario unpauses it.
+func pause(t *testing.T, id string) func() {
+	t.Helper()
 	docker, err := client.New(client.FromEnv, client.WithAPIVersionNegotiation())
 	if err != nil {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
-	if _, err := docker.ContainerPause(ctx, kafkaContainer.GetContainerID(), client.ContainerPauseOptions{}); err != nil {
+	if _, err := docker.ContainerPause(ctx, id, client.ContainerPauseOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	paused := true
@@ -147,7 +235,7 @@ func pauseKafka(t *testing.T) func() {
 			return
 		}
 		paused = false
-		if _, err := docker.ContainerUnpause(ctx, kafkaContainer.GetContainerID(), client.ContainerUnpauseOptions{}); err != nil {
+		if _, err := docker.ContainerUnpause(ctx, id, client.ContainerUnpauseOptions{}); err != nil {
 			t.Fatal(err)
 		}
 	}

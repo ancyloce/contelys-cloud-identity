@@ -4,6 +4,7 @@ package scenario
 
 import (
 	"context"
+	"crypto/rand"
 	"fmt"
 	"slices"
 	"strconv"
@@ -162,7 +163,11 @@ func eventsOf(t *testing.T, principal string, timeout time.Duration, holds func(
 			if string(record.Key) != principal {
 				return
 			}
-			found = append(found, decode(t, record))
+			event, known := decode(t, record)
+			if !known {
+				return
+			}
+			found = append(found, event)
 			slices.SortStableFunc(found, func(a, b published) int { return int(a.Revision - b.Revision) })
 		})
 		if read == 0 && holds(found) {
@@ -175,8 +180,9 @@ func eventsOf(t *testing.T, principal string, timeout time.Duration, holds func(
 }
 
 // decode reads one record of the family: the message that its ce_type names, in the Protobuf binary
-// encoding, with its CloudEvents headers.
-func decode(t *testing.T, record *kgo.Record) published {
+// encoding, with its CloudEvents headers. It reports false for the type that publishUnknown writes,
+// which a subscriber skips as a type that it does not use (the family's contract).
+func decode(t *testing.T, record *kgo.Record) (published, bool) {
 	t.Helper()
 	headers := map[string]string{}
 	for _, header := range record.Headers {
@@ -185,6 +191,9 @@ func decode(t *testing.T, record *kgo.Record) published {
 	event := published{
 		ID: headers["ce_id"], Type: headers["ce_type"], Key: string(record.Key),
 		SpecVersion: headers["ce_specversion"], Source: headers["ce_source"], Encoding: headers["content-type"],
+	}
+	if event.Type == unknownType {
+		return event, false
 	}
 	kind, err := protoregistry.GlobalTypes.FindMessageByName(protoreflect.FullName(event.Type))
 	if err != nil {
@@ -208,7 +217,49 @@ func decode(t *testing.T, record *kgo.Record) published {
 	if session := field("session_id"); session.IsValid() {
 		event.Session = session.String()
 	}
-	return event
+	return event, true
+}
+
+// unknownType is a type of the family that no version of Identity publishes yet.
+const unknownType = "contelys.identity.v1.PrincipalChangedLater"
+
+// publishUnknown publishes a record about principal of a type that this version of Identity does not
+// know, as a later version of Identity would: with the family's headers, keyed by the principal, and
+// with the three fields that every message of the family carries under the same numbers, which
+// PrincipalRegistered holds alone.
+func publishUnknown(t *testing.T, principal string, authorityVersion, revision int64) {
+	t.Helper()
+	kind, err := protoregistry.GlobalTypes.FindMessageByName(principalRegistered)
+	if err != nil {
+		t.Fatal(err)
+	}
+	message := kind.New()
+	fields := message.Descriptor().Fields()
+	message.Set(fields.ByName("principal_id"), protoreflect.ValueOfString(principal))
+	message.Set(fields.ByName("authority_version"), protoreflect.ValueOfInt64(authorityVersion))
+	message.Set(fields.ByName("revision"), protoreflect.ValueOfInt64(revision))
+	value, err := proto.Marshal(message.Interface())
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := kgo.NewClient(kgo.SeedBrokers(kafkaBrokers))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	record := &kgo.Record{Topic: principalTopic, Key: []byte(principal), Value: value, Headers: []kgo.RecordHeader{
+		{Key: "ce_specversion", Value: []byte("1.0")},
+		{Key: "ce_id", Value: []byte(rand.Text())},
+		{Key: "ce_source", Value: []byte("identity")},
+		{Key: "ce_type", Value: []byte(unknownType)},
+		{Key: "ce_time", Value: []byte(time.Now().UTC().Format(time.RFC3339))},
+		{Key: "content-type", Value: []byte("application/protobuf")},
+	}}
+	if err := client.ProduceSync(ctx, record).FirstErr(); err != nil {
+		t.Fatalf("publish a record of an unknown type: %v", err)
+	}
 }
 
 // ofType are the events of kind among events.

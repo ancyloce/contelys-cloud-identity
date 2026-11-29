@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"regexp"
 	"sync"
 	"testing"
 	"time"
@@ -43,7 +44,12 @@ type registeredService struct {
 	mu       sync.Mutex
 	server   *http.Server
 	verifier *tokens.Verifier
+	// traceparent is the traceparent header of the last call that reached the service.
+	traceparent string
 }
+
+// traceContext is a traceparent header of W3C Trace Context, version 00.
+var traceContext = regexp.MustCompile(`^00-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$`)
 
 // startRegistered creates the service's database and starts serving it at a port of every address of
 // this process.
@@ -85,7 +91,7 @@ func (r *registeredService) serve(port int) error {
 		return err
 	}
 	routes := http.NewServeMux()
-	routes.Handle("/"+registeredSlug+"/", http.StripPrefix("/"+registeredSlug, http.HandlerFunc(r.install)))
+	routes.Handle("/"+registeredSlug+"/", http.StripPrefix("/"+registeredSlug, r.tracing(http.HandlerFunc(r.install))))
 	server := &http.Server{Handler: routes, ReadHeaderTimeout: 5 * time.Second}
 	r.mu.Lock()
 	r.server, r.port = server, listener.Addr().(*net.TCPAddr).Port
@@ -94,6 +100,24 @@ func (r *registeredService) serve(port int) error {
 		_ = server.Serve(tls.NewListener(listener, &tls.Config{Certificates: []tls.Certificate{r.certificate}}))
 	}()
 	return nil
+}
+
+// tracing notes the traceparent header of each call before next serves it, so that a scenario can tell
+// whether Identity's calls through Edge's internal listener carry their trace (ADR 0026).
+func (r *registeredService) tracing(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		r.mu.Lock()
+		r.traceparent = request.Header.Get("traceparent")
+		r.mu.Unlock()
+		next.ServeHTTP(w, request)
+	})
+}
+
+// lastTraceparent is the traceparent header of the last call that reached the service.
+func (r *registeredService) lastTraceparent() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.traceparent
 }
 
 // install serves the shared operation with the library's handler, verifying workload tokens against
