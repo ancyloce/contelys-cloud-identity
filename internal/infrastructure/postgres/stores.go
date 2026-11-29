@@ -50,17 +50,6 @@ func (s Sessions) Seen(ctx context.Context, cookie string, now time.Time) error 
 	})
 }
 
-// Create records a new session under the digest of its cookie's value, which is never stored.
-func (s Sessions) Create(ctx context.Context, session sessions.Session, cookie string) error {
-	return s.db.queries.InsertSession(ctx, gen.InsertSessionParams{
-		Digest:       sessions.Digest(cookie),
-		ID:           session.ID,
-		PrincipalID:  session.Principal,
-		LoginSession: session.LoginSession,
-		SignedInAt:   timestamp(session.SignedInAt),
-	})
-}
-
 // Attempts is the store of sign-in attempts.
 type Attempts struct{ db *Database }
 

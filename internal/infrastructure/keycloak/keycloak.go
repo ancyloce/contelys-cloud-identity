@@ -159,7 +159,8 @@ const clockSkew = 30 * time.Second
 
 // VerifyLogout verifies a logout token of Keycloak's back-channel logout, as section 2.6 of OpenID
 // Connect Back-Channel Logout 1.0 asks: its signature against the realm's keys with RS256 alone, its
-// issuer, its audience, the client identity, its times, its event, and no nonce. It returns the
+// issuer, its audience, the client identity, its time of issue and its expiry, which it must carry as
+// an ID token must, its event, and no nonce. It returns the
 // login-session identifier of the token's sid, which the client identity requires. It returns
 // signin.ErrInvalidLogoutToken when the token does not hold, and any other error when the realm's
 // keys cannot be reached.
@@ -185,7 +186,11 @@ func (k *Keycloak) VerifyLogout(ctx context.Context, token string) (string, erro
 	if err := claims.ValidateWithLeeway(expected, clockSkew); err != nil {
 		return "", fmt.Errorf("%w: %v", signin.ErrInvalidLogoutToken, err)
 	}
-	if _, ok := claims.Events[backChannelLogout]; !ok || claims.IssuedAt == nil || claims.Nonce != nil || claims.LoginSession == "" {
+	// ValidateWithLeeway checks the times that a token carries, so their presence is checked here.
+	if claims.IssuedAt == nil || claims.Expiry == nil {
+		return "", fmt.Errorf("%w: it lacks its time of issue or its expiry", signin.ErrInvalidLogoutToken)
+	}
+	if _, ok := claims.Events[backChannelLogout]; !ok || claims.Nonce != nil || claims.LoginSession == "" {
 		return "", fmt.Errorf("%w: not a logout token for a login session", signin.ErrInvalidLogoutToken)
 	}
 	return claims.LoginSession, nil
