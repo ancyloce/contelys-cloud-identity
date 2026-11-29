@@ -15,6 +15,10 @@ import (
 
 	libtokens "github.com/ancyloce/contelys-cloud-libs-service/tokens"
 
+	openapi_types "github.com/oapi-codegen/runtime/types"
+
+	libtokens "github.com/ancyloce/contelys-cloud-libs-service/tokens"
+
 	"github.com/ancyloce/contelys-cloud-identity/internal/application/admission"
 	"github.com/ancyloce/contelys-cloud-identity/internal/application/principals"
 	"github.com/ancyloce/contelys-cloud-identity/internal/application/registration"

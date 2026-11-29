@@ -32,10 +32,9 @@ import (
 	"github.com/ancyloce/contelys-cloud-libs-service/tokens"
 
 	"github.com/ancyloce/contelys-cloud-identity/internal/application/admission"
-	"github.com/ancyloce/contelys-cloud-identity/internal/application/principals"
 	"github.com/ancyloce/contelys-cloud-identity/internal/application/registration"
 	"github.com/ancyloce/contelys-cloud-identity/internal/application/signin"
-	issuing "github.com/ancyloce/contelys-cloud-identity/internal/application/tokens"
+	"github.com/ancyloce/contelys-cloud-identity/internal/application/tokens"
 	"github.com/ancyloce/contelys-cloud-identity/internal/infrastructure/keycloak"
 	"github.com/ancyloce/contelys-cloud-identity/internal/infrastructure/postgres"
 	"github.com/ancyloce/contelys-cloud-identity/internal/infrastructure/signing"
@@ -100,20 +99,6 @@ type settings struct {
 		AdminClientID         string `yaml:"admin_client_id"`
 		AdminClientSecretFile string `yaml:"admin_client_secret_file"`
 	} `yaml:"keycloak"`
-	Kafka struct {
-		// Brokers are the addresses of Kafka's brokers, to which the relay publishes Identity's
-		// events (design section 08).
-		Brokers []string `yaml:"brokers"`
-	} `yaml:"kafka"`
-	// AccessFiles is the directory of the access files of the installed set, one access/<target
-	// slug>.yaml of the shared contracts for each target, which the deployment renders (Identity ADR
-	// 0009). Identity reads them at its start.
-	AccessFiles string `yaml:"access_files"`
-	// SecretDigests holds, by the slug of each deployable that requests workload tokens, the digests
-	// of its secret: SHA-256 of the secret as the deployable presents it, without the final line
-	// break of its file, in lowercase hex. A deployable has one digest, or two while its secret
-	// rotates (design section 06).
-	SecretDigests map[string][]issuing.Digest `yaml:"secret_digests"`
 }
 
 func validate(s settings) error {
@@ -132,31 +117,9 @@ func validate(s settings) error {
 		{"keycloak.realm", s.Keycloak.Realm},
 		{"keycloak.client_id", s.Keycloak.ClientID},
 		{"keycloak.client_secret_file", s.Keycloak.ClientSecretFile},
-		{"keycloak.admin_client_id", s.Keycloak.AdminClientID},
-		{"keycloak.admin_client_secret_file", s.Keycloak.AdminClientSecretFile},
-		{"access_files", s.AccessFiles},
 	} {
 		if setting.value == "" {
 			return fmt.Errorf("%s is required", setting.name)
-		}
-	}
-	if len(s.Kafka.Brokers) == 0 || slices.Contains(s.Kafka.Brokers, "") {
-		return errors.New("kafka.brokers is required, and names no empty address")
-	}
-	if slices.Contains(s.SigningKeys.Published.Internal, "") || slices.Contains(s.SigningKeys.Published.Workload, "") {
-		return errors.New("signing_keys.published names no empty path")
-	}
-	for deployable, digests := range s.SecretDigests {
-		if !issuing.IsSlug(deployable) {
-			return fmt.Errorf("secret_digests: %q is not a deployable's slug", deployable)
-		}
-		if len(digests) == 0 || len(digests) > issuing.MaxDigests {
-			return fmt.Errorf("secret_digests.%s: one or two digests are required", deployable)
-		}
-		for n, digest := range digests {
-			if slices.Contains(digests[:n], digest) {
-				return fmt.Errorf("secret_digests.%s: a digest is listed twice", deployable)
-			}
 		}
 	}
 	return nil
@@ -302,20 +265,8 @@ func serve(ctx context.Context, args []string, out io.Writer) int {
 		return 1
 	}
 	defer database.Close()
-	keys := signing.NewKeys(signing.Files{
-		Internal: signing.KeyFiles{Signing: values.SigningKeys.Internal, Published: values.SigningKeys.Published.Internal},
-		Workload: signing.KeyFiles{Signing: values.SigningKeys.Workload, Published: values.SigningKeys.Published.Workload},
-	})
-	permits, err := readAccess(values.AccessFiles)
-	if err != nil {
-		logger.Error("the access files were refused", "error", err)
-		return 1
-	}
-	workloads := issuing.Workloads{Signer: keys, Secrets: values.SecretDigests, Permits: permits, Now: time.Now}
-	// A browser's Origin never ends with a slash.
-	applicationOrigin := strings.TrimSuffix(values.ApplicationOrigin, "/")
-	// Identity trusts only the installation's certificate authority (ADR 0039).
-	keycloakClient := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: authority}}, Timeout: keycloakTimeout}
+	go migrate(ctx, database, logger)
+	keys := signing.NewKeys(values.SigningKeys.Internal, values.SigningKeys.Workload)
 	authorizationServer := keycloak.New(keycloak.Settings{
 		PublicURL:        values.Keycloak.PublicURL,
 		InternalURL:      values.Keycloak.InternalURL,
@@ -394,14 +345,11 @@ func serve(ctx context.Context, args []string, out io.Writer) int {
 		Admission: admission.Service{
 			Sessions: database.Sessions(), Tokens: keys, ApplicationOrigin: applicationOrigin, Now: time.Now,
 		},
-		Registration: registering,
-		Principals:   principals.Service{Store: database.Principals()},
-		KeySet:       issuing.KeySet{Signer: keys},
-		Workloads:    workloads,
-		Logger:       logger,
-	}, verifier,
-		// Readiness says that Identity can decide admission (design section 12). Whether the relay
-		// publishes is a signal that does not take the instance out of routing.
+		Admission: admission.Service{Sessions: database.Sessions(), Tokens: keys, Now: time.Now},
+		KeySet:    tokens.KeySet{Signer: keys},
+		Logger:    logger,
+	},
+		// Readiness says that Identity can decide admission (design section 12).
 		health.Check{Name: "database", Required: true, Run: database.Check},
 		health.Check{Name: "signing-keys", Required: true, Run: keys.Check},
 		health.Check{Name: "relay", Required: false, Run: relay.Check},
