@@ -1,0 +1,12 @@
+# The client of the shared operation that installs a minimum authority version,
+# openapi/shared/minimum-authority-version.yaml (ADR 0068, Identity ADR 0009).
+package: gen
+output: gen/minimum-authority-version.gen.go
+generate:
+  models: true
+  client: true
+# The operation's problem body refers to the shared one. oapi-codegen needs a mapping to load that
+# reference, and then merges its fields into MinimumAuthorityVersionProblem, so no type of the shared
+# file is referenced and none is generated.
+import-mapping:
+  ./problem.yaml: "-"

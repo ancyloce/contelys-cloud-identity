@@ -8,6 +8,36 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+type Audit struct {
+	ID          int64
+	RecordedAt  pgtype.Timestamptz
+	Actor       string
+	Action      string
+	PrincipalID string
+	Reason      string
+	OperationID pgtype.Text
+}
+
+type Operation struct {
+	ID          string
+	Kind        string
+	PrincipalID string
+	Operator    string
+	Reason      string
+	State       string
+	StartedAt   pgtype.Timestamptz
+	SucceededAt pgtype.Timestamptz
+}
+
+type OperationStep struct {
+	OperationID  string
+	Kind         string
+	Target       string
+	State        string
+	DoneAt       pgtype.Timestamptz
+	Acknowledged pgtype.Int8
+}
+
 type Principal struct {
 	ID               string
 	State            string
