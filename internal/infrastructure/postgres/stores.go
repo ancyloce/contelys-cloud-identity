@@ -117,6 +117,19 @@ func (p Principals) Find(ctx context.Context, id string) (principals.Principal, 
 	return principal(row), true, nil
 }
 
+// FindAll returns the principals that ids name and that exist, in no particular order.
+func (p Principals) FindAll(ctx context.Context, ids []string) ([]principals.Principal, error) {
+	rows, err := p.db.queries.FindPrincipals(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
+	found := make([]principals.Principal, 0, len(rows))
+	for _, row := range rows {
+		found = append(found, principal(row))
+	}
+	return found, nil
+}
+
 func principal(row gen.Principal) principals.Principal {
 	return principals.Principal{
 		ID: row.ID, State: principals.State(row.State), AuthorityVersion: row.AuthorityVersion, Revision: row.Revision,
