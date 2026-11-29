@@ -413,7 +413,11 @@ func serve(ctx context.Context, args []string, out io.Writer) int {
 		Store: database.Revocation(jobsClient), Registered: installed.registered, Accounts: admin,
 		Minimums: authorityminimums.Client{
 			Edge: values.Edge.InternalURL,
-			HTTP: &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: authority, ServerName: edgeName}}, Timeout: edgeTimeout},
+			// Each call carries its trace to the registered domain service (ADR 0026).
+			HTTP: &http.Client{
+				Transport: telemetry.Transport(&http.Transport{TLSClientConfig: &tls.Config{RootCAs: authority, ServerName: edgeName}}),
+				Timeout:   edgeTimeout,
+			},
 			// Identity mints the workload tokens of its own calls in process (design section 06).
 			Token: func(target string) (string, error) {
 				issued, err := workloads.Own(target)
