@@ -134,9 +134,10 @@ func Recorded(event Event) Principal {
 
 // Reapply returns the principal after an event of its own that the reading of Identity's own topic at
 // start finds above its revision (Identity ADR 0008): the event's revision, the higher of the two
-// authority versions, and the event's change of state. recorded tells whether the reading recorded the
-// principal because the database did not know it; such a principal stays disabled, because nobody can
-// sign in as it any more, and its authority version stays above every event's.
+// authority versions, and the event's change of state, of which an event of the kind Unknown has none.
+// recorded tells whether the reading recorded the principal because the database did not know it; such
+// a principal stays disabled, because nobody can sign in as it any more, and its authority version
+// stays above every event's.
 func (p Principal) Reapply(event Event, recorded bool) Principal {
 	p.Revision = event.Revision
 	version := event.AuthorityVersion
@@ -176,8 +177,8 @@ const (
 	AccountDeleted
 )
 
-// Account returns what Keycloak's account of the principal must be.
-func (p Principal) Account() AccountState {
+// AccountState returns what Keycloak's account of the principal must be.
+func (p Principal) AccountState() AccountState {
 	switch p.State {
 	case Erased:
 		return AccountDeleted
@@ -185,4 +186,11 @@ func (p Principal) Account() AccountState {
 		return AccountDisabled
 	}
 	return AccountEnabled
+}
+
+// Described reports whether Identity holds the principal's name and address. It holds none of an
+// erased principal, whose erasure removed them, nor of a principal that the reading of Identity's own
+// topic recorded after a restore, which never had them at Identity (Identity ADR 0008).
+func (p Principal) Described() bool {
+	return p.State != Erased && p.Address != ""
 }

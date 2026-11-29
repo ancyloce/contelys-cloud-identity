@@ -15,6 +15,10 @@ const (
 	PrincipalEnabled
 	// PrincipalErased is an erasure that completed.
 	PrincipalErased
+	// Unknown is an event of a type that this version of Identity does not know, which a later version
+	// published and the reading of Identity's own topic at start finds. It carries what every event
+	// carries, and Identity never publishes it.
+	Unknown
 )
 
 // Event is a change of a principal that the principal family publishes. Every event raises the

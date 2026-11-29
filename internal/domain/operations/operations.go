@@ -35,15 +35,28 @@ const (
 	Minimum StepKind = "minimum"
 )
 
-// Account is the target of the Keycloak step.
-const Account = "account"
-
 // Step is one step of an operation: the account at Keycloak, or a registered domain service, by its
 // slug, that must acknowledge.
 type Step struct {
 	Kind   StepKind
 	Target string
 }
+
+// AccountStep is the Keycloak step of every operation, whose target is the principal's account.
+var AccountStep = Step{Kind: Keycloak, Target: "account"}
+
+// String names the step by its kind and its target, such as minimum:projects, as the signal of an
+// operation in progress beyond its threshold does (design section 07).
+func (s Step) String() string { return string(s.Kind) + ":" + s.Target }
+
+// State is how far an operation is: in progress until every step is done, and then succeeded.
+type State string
+
+// The states of an operation.
+const (
+	InProgress State = "in_progress"
+	Succeeded  State = "succeeded"
+)
 
 // Operation is one operation on a principal.
 type Operation struct {
@@ -60,26 +73,45 @@ type Operation struct {
 // step brings the account to what the principal's state requires, and a disable and an erasure also
 // wait for each of registered, the registered domain services, to acknowledge the minimum.
 func New(kind Kind, principal, operator, reason string, registered []string, now time.Time) Operation {
-	steps := []Step{{Keycloak, Account}}
+	steps := []Step{AccountStep}
 	if kind != Enable {
-		for _, service := range registered {
-			steps = append(steps, Step{Minimum, service})
-		}
+		steps = append(steps, minimums(registered)...)
 	}
 	return Operation{
 		ID: rand.Text(), Kind: kind, Principal: principal, Operator: operator, Reason: reason, StartedAt: now, Steps: steps,
 	}
 }
 
-// AccountTarget returns what the Keycloak step of an operation of kind brings its principal's account
-// to, with pending the operation's steps that are still pending. It is what the principal's state
-// requires, but an erasure deletes the account only once every registered domain service has
-// acknowledged the minimum, so that the principal is disabled strictly first (design section 07).
-func AccountTarget(kind Kind, principal principals.Principal, pending []Step) principals.AccountState {
-	if kind == Erase && !waitsForMinimums(pending) {
-		return principals.AccountDeleted
+// minimums returns the minimum step of each of registered, the registered domain services.
+func minimums(registered []string) []Step {
+	steps := make([]Step, 0, len(registered))
+	for _, service := range registered {
+		steps = append(steps, Step{Minimum, service})
 	}
-	return principal.Account()
+	return steps
+}
+
+// AccountTarget returns what the Keycloak step of an operation of kind brings its principal's account
+// to, with pending the operation's steps that are still pending, and whether the step is done once the
+// account is so. The target is what the principal's state requires, but an erasure deletes the account
+// only once every registered domain service has acknowledged the minimum, so that the principal is
+// disabled strictly first (design section 07): until then its step stays pending.
+func AccountTarget(kind Kind, principal principals.Principal, pending []Step) (target principals.AccountState, done bool) {
+	target = principal.AccountState()
+	if kind != Erase {
+		return target, true
+	}
+	if !waitsForMinimums(pending) {
+		target = principals.AccountDeleted
+	}
+	return target, target == principals.AccountDeleted
+}
+
+// OnlyKeycloakPending reports whether pending, an operation's pending steps, holds its Keycloak step
+// and no minimum step any more. An erasure's Keycloak step waits for that before it deletes the
+// account, so its job runs again then.
+func OnlyKeycloakPending(pending []Step) bool {
+	return len(pending) > 0 && !waitsForMinimums(pending)
 }
 
 // waitsForMinimums reports whether pending holds a minimum step.
@@ -99,23 +131,37 @@ const (
 	RestoreReason = "restore"
 )
 
-// Restoring returns the kind of the operation that brings Keycloak and the registered domain services
-// back to a principal that the reading of Identity's own topic changed from before to after, and false
-// when none is needed. recorded tells whether the reading recorded the principal, which before then
-// does not describe. A change of state needs the operation of the new state, and so does a principal
-// that is not active and whose authority version rose, because its minimum must be installed again.
-func Restoring(before principals.Principal, recorded bool, after principals.Principal) (Kind, bool) {
-	switch {
-	case recorded, before.State != after.State:
-	case after.State != principals.Active && after.AuthorityVersion > before.AuthorityVersion:
-	default:
-		return "", false
+// Reading is what the reading of Identity's own topic at start changed of one principal (Identity ADR
+// 0008): the principal before the reading's first change, unless the reading recorded the principal
+// because the database did not know it, which Before then does not describe.
+type Reading struct {
+	Before   principals.Principal
+	Recorded bool
+}
+
+// Restoring returns the operation, started at now, that brings Keycloak and the registered domain
+// services back to a principal that the reading of Identity's own topic left as after, and false when
+// none is needed. A change of state needs the operation of the new state. A principal whose authority
+// version rose needs its minimum installed again in each of registered, whatever its state, because
+// the reading re-applied a disable whose minimum the restore took back (Identity ADR 0008, ADR 0050):
+// also when an enable after it left the principal active, whose operation then waits for the
+// acknowledgements as a disable's does. A principal that the reading recorded is above every version
+// that it was admitted at.
+func Restoring(reading Reading, after principals.Principal, registered []string, now time.Time) (Operation, bool) {
+	raised := reading.Recorded || after.AuthorityVersion > reading.Before.AuthorityVersion
+	if !raised && reading.Before.State == after.State {
+		return Operation{}, false
 	}
+	kind := Disable
 	switch after.State {
 	case principals.Active:
-		return Enable, true
+		kind = Enable
 	case principals.Erased:
-		return Erase, true
+		kind = Erase
 	}
-	return Disable, true
+	operation := New(kind, after.ID, Restorer, RestoreReason, registered, now)
+	if kind == Enable && raised {
+		operation.Steps = append(operation.Steps, minimums(registered)...)
+	}
+	return operation, true
 }
