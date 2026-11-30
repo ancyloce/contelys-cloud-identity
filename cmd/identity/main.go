@@ -14,6 +14,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"slices"
@@ -124,6 +125,12 @@ type settings struct {
 	// break of its file, in lowercase hex. A deployable has one digest, or two while its secret
 	// rotates (design section 06).
 	SecretDigests map[string][]issuing.Digest `yaml:"secret_digests"`
+	Telemetry     struct {
+		// CollectorURL is the address of the OpenTelemetry Collector's OTLP receiver over HTTPS, such as
+		// https://collector:4318, to which Identity sends its spans. Without it the spans are dropped.
+		// The key is provisional until issue 11 of the phase 1 platform places the Collector.
+		CollectorURL string `yaml:"collector_url"`
+	} `yaml:"telemetry"`
 }
 
 func validate(s settings) error {
@@ -156,6 +163,12 @@ func validate(s settings) error {
 	}
 	if slices.Contains(s.SigningKeys.Published.Internal, "") || slices.Contains(s.SigningKeys.Published.Workload, "") {
 		return errors.New("signing_keys.published names no empty path")
+	}
+	if s.Telemetry.CollectorURL != "" {
+		// TLS alone, as on every internal connection (ADR 0039).
+		if address, err := url.Parse(s.Telemetry.CollectorURL); err != nil || address.Host == "" || address.Scheme != "https" {
+			return errors.New("telemetry.collector_url is an https address")
+		}
 	}
 	for deployable, digests := range s.SecretDigests {
 		if !issuing.IsSlug(deployable) {
@@ -239,7 +252,7 @@ func operate(ctx context.Context, kind string, args []string, out io.Writer) int
 	// workers, because River accepts only the jobs of a kind that its workers know, and starts no queue,
 	// so that none of them runs in the command.
 	workers := river.NewWorkers()
-	jobs.Register(workers, jobs.UseCases{}, nil)
+	jobs.Register(workers, jobs.UseCases{}, nil, nil)
 	jobsClient, err := jobqueue.New(database.Pool(), jobqueue.Options{Workers: workers})
 	if err != nil {
 		fmt.Fprintln(out, name+":", err)
@@ -315,11 +328,24 @@ func serve(ctx context.Context, args []string, out io.Writer) int {
 		return 2
 	}
 
-	// No exporter yet: the spans are dropped until Identity sends them to the OpenTelemetry
-	// Collector (issue 11 of the phase 1 platform). The trace context still travels, and the logs
-	// still carry it.
-	logger, shutdown := telemetry.Setup(slug, nil, out)
-	defer func() { _ = shutdown(context.WithoutCancel(ctx)) }()
+	// Every log line and every span is redacted, and the spans are dropped until the configuration
+	// names the Collector that receives them (design section 12).
+	spans := &redactedSpans{}
+	logger, shutdown := telemetry.Setup(slug, spans, out)
+	logger = slog.New(redacting{logger.Handler()})
+	// What a library writes through the default logger, as River's migrations do, takes the same way.
+	slog.SetDefault(logger)
+	defer func() {
+		// The last spans leave within the limit, also when the Collector cannot be reached.
+		flushing, cancel := context.WithTimeout(context.WithoutCancel(ctx), flushTimeout)
+		defer cancel()
+		_ = shutdown(flushing)
+	}()
+	report, err := newSignals(slug)
+	if err != nil {
+		logger.Error("the signals could not be set up", "error", err)
+		return 1
+	}
 	store, err := openConfig(path)
 	if err != nil {
 		logger.Error("the configuration was refused", "error", err)
@@ -344,6 +370,14 @@ func serve(ctx context.Context, args []string, out io.Writer) int {
 		logger.Error("the TLS files were refused", "error", err)
 		return 1
 	}
+	if values.Telemetry.CollectorURL != "" {
+		destination, err := collector(ctx, values.Telemetry.CollectorURL, authority)
+		if err != nil {
+			logger.Error("the spans cannot be sent", "error", err)
+			return 1
+		}
+		spans.sendTo(destination)
+	}
 	database, err := postgres.Open(values.Database.URL, values.Database.PasswordFile)
 	if err != nil {
 		logger.Error("the database settings were refused", "error", err)
@@ -357,6 +391,10 @@ func serve(ctx context.Context, args []string, out io.Writer) int {
 	installed, err := readAccess(values.AccessFiles)
 	if err != nil {
 		logger.Error("the access files were refused", "error", err)
+		return 1
+	}
+	if err := report.observe(database, installed.registered); err != nil {
+		logger.Error("the signals could not be set up", "error", err)
 		return 1
 	}
 	workloads := issuing.Workloads{Signer: keys, Secrets: values.SecretDigests, Permits: installed.permits, Now: time.Now}
@@ -394,7 +432,9 @@ func serve(ctx context.Context, args []string, out io.Writer) int {
 			{Every: operationWatchEvery, Args: revocation.Watch{}},
 			{Every: comparisonEvery, Args: revocation.Comparison{}},
 		},
-		Logger: logger,
+		// River writes its own lines about a job outside the job's span: they carry the job's
+		// identifier, which the span carries too, and no trace identifier.
+		Logger: logger.With("component", riverComponent),
 	})
 	if err != nil {
 		logger.Error("the jobs could not be set up", "error", err)
@@ -426,7 +466,7 @@ func serve(ctx context.Context, args []string, out io.Writer) int {
 		},
 		Issuer: authorizationServer.Issuer(), Now: time.Now,
 	}
-	jobs.Register(workers, jobs.UseCases{SignIn: signIn, Registration: registering, Revocation: revoking}, logger)
+	jobs.Register(workers, jobs.UseCases{SignIn: signIn, Registration: registering, Revocation: revoking}, logger, report.repeatedCommands)
 	// The reading of Identity's own topic comes before River's jobs and the relay start: a job that
 	// raised a principal's revision first would make the reading skip that principal's events, and a
 	// relay that published first would move the positions past events not read yet (Identity ADR 0008).
@@ -474,8 +514,9 @@ func serve(ctx context.Context, args []string, out io.Writer) int {
 		Principals:   principals.Service{Store: database.Principals()},
 		KeySet:       issuing.KeySet{Signer: keys},
 		Workloads:    workloads,
+		SignedIn:     report.signedIn,
 		Logger:       logger,
-	}, verifier,
+	}, verifier, report.scrape,
 		// Readiness says that Identity can decide admission (design section 12). Whether the relay
 		// publishes is a signal that does not take the instance out of routing.
 		health.Check{Name: "database", Required: true, Run: database.Check},
@@ -537,6 +578,12 @@ const (
 	edgeName    = "edge"
 	edgeTimeout = 20 * time.Second
 )
+
+// riverComponent marks the log lines that River writes itself.
+const riverComponent = "river"
+
+// flushTimeout bounds the sending of the last spans when an instance stops.
+const flushTimeout = 5 * time.Second
 
 // migrationRetry is how long an instance waits before it tries its migrations again.
 const migrationRetry = 2 * time.Second
