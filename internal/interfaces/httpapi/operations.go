@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -33,9 +34,24 @@ type UseCases struct {
 	Principals   principals.Service
 	KeySet       tokens.KeySet
 	Workloads    tokens.Workloads
+	// SignedIn counts a sign-in that reached the callback, with its outcome, one of SignInOutcomes
+	// (design section 12).
+	SignedIn func(ctx context.Context, outcome string)
 	// Logger records why an operation could not be completed, which its answer never says.
 	Logger *slog.Logger
 }
+
+// The outcomes of a sign-in that reached the callback: a session, a callback that Keycloak or the
+// attempt does not bear out, a principal that is not active, and a sign-in that could not be completed.
+const (
+	SignInCompleted   = "completed"
+	SignInFailed      = "failed"
+	SignInNotActive   = "not_active"
+	SignInUnavailable = "unavailable"
+)
+
+// SignInOutcomes lists the outcomes of a sign-in.
+var SignInOutcomes = []string{SignInCompleted, SignInFailed, SignInNotActive, SignInUnavailable}
 
 // limitKeyHeader is the header of an admitted answer that carries the limit key (design section 05).
 const limitKeyHeader = "X-Contelys-Limit-Key"
@@ -144,13 +160,17 @@ func (o operations) CompleteSignIn(w http.ResponseWriter, r *http.Request, param
 	})
 	switch {
 	case errors.Is(err, signin.ErrFailed):
+		o.SignedIn(r.Context(), SignInFailed)
 		o.Logger.InfoContext(r.Context(), "a sign-in failed", "error", err)
 		writeProblem(w, r, http.StatusBadRequest, gen.IdentityErrorCodeSignInFailed, signInFailedTitle)
 	case errors.Is(err, signin.ErrNotActive):
+		o.SignedIn(r.Context(), SignInNotActive)
 		writeProblem(w, r, http.StatusForbidden, gen.IdentityErrorCodePrincipalNotActive, notActiveTitle)
 	case err != nil:
+		o.SignedIn(r.Context(), SignInUnavailable)
 		o.failed(w, r, "completeSignIn", err)
 	default:
+		o.SignedIn(r.Context(), SignInCompleted)
 		http.SetCookie(w, cookie(signInCookie, "", -1, http.SameSiteLaxMode))
 		http.SetCookie(w, cookie(sessionCookie, completed.Cookie, 0, http.SameSiteStrictMode))
 		w.Header().Set("Location", completed.ReturnPath)
