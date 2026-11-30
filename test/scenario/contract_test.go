@@ -120,6 +120,9 @@ func TestIdentityAnswersAsItsContractSays(t *testing.T) {
 	k := startKeycloak(t)
 	database := sharedPostgres.database(t)
 	instance := startSignedInIdentity(t, k, database.url)
+	// Add the passive signing key before the first sign-in, which populates Identity's cached key set.
+	// Adding it after a sign-in makes the logout check depend on the key-set refetch interval.
+	key, kid := k.passiveKey(t)
 	registered.trust(t, instance)
 	already := len(breaches())
 	before := make([]map[string]int, len(contractVersions))
@@ -195,7 +198,6 @@ func TestIdentityAnswersAsItsContractSays(t *testing.T) {
 	answer, body = instance.logout(t, forgedLogoutToken(t))
 	expect("a logout token that does not verify", answer, body, http.StatusBadRequest)
 	other := instance.signIn(t, k)
-	key, kid := k.passiveKey(t)
 	loginSessions := k.loginSessions(t, k.accountID(t, other.address))
 	if len(loginSessions) != 1 {
 		t.Fatalf("Keycloak holds %d login sessions of the second browser, want one", len(loginSessions))
