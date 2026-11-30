@@ -23,7 +23,12 @@
       "options": { "cwd": "{projectRoot}" }
     },
     "scenario-test": {
-      "command": "go test -tags scenario -count=1 ./test/scenario/...",
+      "command": "go test -tags scenario -count=1 -timeout 30m ./test/scenario/...",
+      "options": { "cwd": "{projectRoot}", "env": { "GOWORK": "off" } },
+      "dependsOn": ["image"]
+    },
+    "contract-test": {
+      "command": "go test -tags contract -count=1 ./test/contract/...",
       "options": { "cwd": "{projectRoot}", "env": { "GOWORK": "off" } },
       "dependsOn": ["image"]
     }
