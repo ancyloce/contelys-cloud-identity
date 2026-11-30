@@ -1,0 +1,7 @@
+# The collection whose modules the realm's play calls, at its exact version. The Dockerfile installs it
+# without the collections that it names for its roles, which the play does not use. The tooling image
+# of a set reads this file and requirements.txt (deploy/tooling/Dockerfile of the parent repository), so
+# that an installation applies the realm with the versions that the scenarios tested (ADR 0058).
+collections:
+  - name: middleware_automation.keycloak
+    version: 3.1.3

@@ -143,7 +143,7 @@ func TestARegistrationSendsNothingForAnAccountInUseOrBeyondTheLimit(t *testing.T
 // one account exists, and the person gets their link (design section 03, Identity ADR 0003).
 func TestALostAnswerToACreationGivesOneAccount(t *testing.T) {
 	k := startKeycloak(t)
-	proxy := startLossyProxy(t)
+	proxy := startLossyProxy(t, "")
 	in := newInputs(t, sharedPostgres.create(t))
 	in.write(t, keycloakSecret, []byte(k.identitySecret))
 	in.write(t, keycloakAdminSecret, []byte(k.adminSecret))
@@ -220,6 +220,8 @@ func (k *keycloak) accounts(t *testing.T, address string) int {
 // through the realm's partial import, which keeps the time of creation that it is given.
 func (k *keycloak) importAccount(t *testing.T, address string, verified bool, created time.Time) {
 	t.Helper()
+	learn("address", address)
+	learn("name", "A Person")
 	status, body := k.do(t, http.MethodPost, adminAPI+"/partialImport", k.adminToken(t), map[string]any{
 		"ifResourceExists": "FAIL",
 		"users": []map[string]any{{
@@ -242,6 +244,7 @@ func (k *keycloak) importAccount(t *testing.T, address string, verified bool, cr
 // confirmation (design section 03).
 func (k *keycloak) followLink(t *testing.T, link, password, name string) {
 	t.Helper()
+	learn("name", name)
 	browser := k.browser(t)
 	answer, page := browse(t, browser, http.MethodGet, link, nil)
 	proceed := regexp.MustCompile(`<a[^>]+href="([^"]+)"[^>]*>[^<]*(?:proceed|Proceed)`)
@@ -291,8 +294,9 @@ func (k *keycloak) followLink(t *testing.T, link, password, name string) {
 const lossyName = "keycloak-lossy"
 
 // startLossyProxy starts the proxy of test/scenario/lossy/ in front of the run's Keycloak, with a
-// certificate for its name from the run's certificate authority.
-func startLossyProxy(t *testing.T) testcontainers.Container {
+// certificate for its name from the run's certificate authority. echo is what the proxy adds to the
+// Location with which it answers the creation of an echoed- address.
+func startLossyProxy(t *testing.T, echo string) testcontainers.Container {
 	t.Helper()
 	dir := t.TempDir()
 	certificate, key, _ := ca.Issue(t, lossyName)
@@ -306,7 +310,7 @@ func startLossyProxy(t *testing.T) testcontainers.Container {
 			FromDockerfile: testcontainers.FromDockerfile{Context: "lossy", Repo: "contelys/identity-scenario-lossy", Tag: "scenario", KeepImage: true},
 			Networks:       []string{dockerNetwork.Name},
 			NetworkAliases: map[string][]string{dockerNetwork.Name: {lossyName}},
-			Env:            map[string]string{"TARGET": "https://" + keycloakName + ":8443"},
+			Env:            map[string]string{"TARGET": "https://" + keycloakName + ":8443", "ECHO": echo},
 			HostConfigModifier: func(hc *container.HostConfig) {
 				hc.Binds = append(hc.Binds, dir+":/certs:ro")
 			},

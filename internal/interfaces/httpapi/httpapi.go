@@ -39,17 +39,19 @@ type Router struct {
 	verifier *tokens.Verifier
 }
 
-// New returns a router that serves GET /livez, GET /readyz and GET /revision outside any trace, to
-// callers with or without a client certificate, and every operation of Identity's contract. applied
-// reports the revision and digest of the configuration in force, useCases are what the operations
-// call, verifier verifies the internal token or the workload token of the routes that require one, as
-// it does for every recipient (ADR 0052), and checks are Identity's signals of readiness.
-func New(applied func() (revision, digest string), useCases UseCases, verifier *tokens.Verifier, checks ...health.Check) *Router {
+// New returns a router that serves GET /livez, GET /readyz, GET /revision and GET /metrics outside any
+// trace, to callers with or without a client certificate, and every operation of Identity's contract.
+// applied reports the revision and digest of the configuration in force, useCases are what the
+// operations call, verifier verifies the internal token or the workload token of the routes that
+// require one, as it does for every recipient (ADR 0052), scrape serves Identity's signals to
+// Prometheus (design section 12), and checks are Identity's signals of readiness.
+func New(applied func() (revision, digest string), useCases UseCases, verifier *tokens.Verifier, scrape http.Handler, checks ...health.Check) *Router {
 	probes := health.Handler(applied, checks...)
 	mux := http.NewServeMux()
 	for _, probe := range []string{"/livez", "/readyz", "/revision"} {
 		mux.Handle("GET "+probe, probes)
 	}
+	mux.Handle("GET /metrics", scrape)
 	router := &Router{mux: mux, verifier: verifier}
 	gen.HandlerWithOptions(operations{useCases}, gen.StdHTTPServerOptions{BaseRouter: router, ErrorHandlerFunc: invalidParameter})
 	return router

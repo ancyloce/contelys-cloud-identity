@@ -1,0 +1,62 @@
+# Identity's alert rules (design section 12, ticket T20). Prometheus reads their series from GET
+# /metrics of each instance. Every threshold is a provisional value of the design, set with the first
+# measurements. The tests beside this file, identity.rules.test.yaml, run under promtool.
+groups:
+  - name: identity
+    rules:
+      # A disable or an erasure completes only when Keycloak's state matches and every registered
+      # domain service has acknowledged (design section 07). Every instance reports the same age, read
+      # from the database, so the rule takes the largest.
+      - alert: IdentityOperationInProgressBeyondThreshold
+        expr: max(identity_operation_oldest_age_seconds) > 900
+        for: 1m
+        annotations:
+          summary: An operation on a principal has been in progress for more than 15 minutes.
+          description: >-
+            The principal stays refused, and the operation completes once Keycloak and every registered
+            domain service can be reached. The warning "an operation is in progress beyond its threshold"
+            in Identity's log names the operation and its pending steps. Nothing is taken off the list
+            to finish it.
+
+      # Identity repeats a command to Keycloak until Keycloak's state matches its own (Identity ADR
+      # 0003), and its hourly comparison repeats the commands of every account that differs. Many
+      # repetitions mean that Keycloak cannot be reached or refuses the commands, or that the two stores
+      # drift apart.
+      - alert: IdentityRepeatsCommandsToKeycloak
+        expr: sum(increase(identity_keycloak_commands_repeated_total[15m])) > 10
+        annotations:
+          summary: Identity has repeated commands to Keycloak more than 10 times in 15 minutes.
+          description: >-
+            Registrations, sign-outs and operations on principals wait for Keycloak, or its accounts
+            differ from Identity's principals. Check that Keycloak answers on its internal address and
+            that the secret of the client identity-admin is the realm's. The label job_kind names the
+            jobs that repeat.
+
+      # Edge admits nothing while the authentication endpoint answers 503 (design section 05).
+      - alert: IdentityAuthenticationAnswers503
+        expr: >-
+          sum(rate(http_server_request_duration_seconds_count{http_route="/internal/v1/authentication",http_response_status_code="503"}[5m]))
+          /
+          sum(rate(http_server_request_duration_seconds_count{http_route="/internal/v1/authentication"}[5m]))
+          > 0.01
+        for: 5m
+        annotations:
+          summary: More than 1% of the authentication endpoint's answers are 503.
+          description: >-
+            Identity cannot decide admission for those requests, and Edge refuses them. Check that
+            Identity's database can be read within the endpoint's deadline of 250 ms.
+
+      # The authentication endpoint answers 503 once its deadline of 250 ms passes, so its latency never
+      # shows more than the deadline. The rule warns at 100 ms, well before the deadline, while the
+      # requests are still admitted.
+      - alert: IdentityAuthenticationIsSlow
+        expr: >-
+          histogram_quantile(0.99, sum by (le) (rate(http_server_request_duration_seconds_bucket{http_route="/internal/v1/authentication"}[5m])))
+          > 0.1
+        for: 5m
+        annotations:
+          summary: The 99th percentile of the authentication endpoint's latency is above 100 ms.
+          description: >-
+            Every request on an authenticated route waits for this endpoint, which answers 503 at its
+            deadline of 250 ms. Check the load of Identity's instances and of its database, and the
+            connections of its pool.

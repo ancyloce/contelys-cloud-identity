@@ -1,0 +1,57 @@
+# Identity's pipeline (repository layout standard, Independence rule 4). Every run checks Identity inside
+# the parent repository, with its submodules and Identity's submodule at the commit under test. A push
+# to main runs lint, test and image. A pull request also runs contract-test and scenario-test from the
+# parent checkout, where the shared contracts are mounted beside Identity (ticket T21).
+name: pipeline
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      # Every repository is public, so the checkout needs no credential. The full depth reaches the
+      # submodules and the tags: contract-test reads the previous released version of the shared
+      # contracts from their version tags, and the latest product version from the parent's tags
+      # product/… (ADR 0057).
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ github.repository_owner }}/contelys-cloud
+          fetch-depth: 0
+          submodules: true
+          persist-credentials: false
+      - name: Identity at the commit under test
+        run: |
+          git -C services/identity fetch --tags origin "$GITHUB_SHA"
+          git -C services/identity checkout --detach FETCH_HEAD
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: npm
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: services/identity/go.mod
+          cache-dependency-path: services/identity/go.sum
+      # lint scans the directory with gitleaks in Docker, and image builds contelys/identity.
+      - name: Checks
+        env:
+          NX_NO_CLOUD: "true"
+        run: |
+          npm ci
+          npx nx run identity:lint
+          npx nx run identity:test
+          npx nx run identity:image
+      # Both targets start the image that the step above built, with PostgreSQL, Kafka and Keycloak at
+      # the test baseline.
+      - name: Contract tests and scenarios
+        if: github.event_name == 'pull_request'
+        env:
+          NX_NO_CLOUD: "true"
+        run: |
+          npx nx run identity:contract-test
+          npx nx run identity:scenario-test

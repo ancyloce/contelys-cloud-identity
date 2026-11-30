@@ -24,26 +24,68 @@ type UseCases struct {
 	Revocation   revocation.Service
 }
 
-// Register adds a worker for each of Identity's jobs to workers. The operations' jobs log their
-// acknowledgements and signals with logger.
-func Register(workers *river.Workers, useCases UseCases, logger *slog.Logger) {
-	river.AddWorker(workers, &deleteLoginSession{signIn: useCases.SignIn})
-	river.AddWorker(workers, &sessionExpiry{signIn: useCases.SignIn})
-	river.AddWorker(workers, &createAccount{registration: useCases.Registration})
-	river.AddWorker(workers, &registrationExpiry{registration: useCases.Registration})
-	river.AddWorker(workers, &keycloakCommands{revocation: useCases.Revocation, logger: logger})
-	river.AddWorker(workers, &installMinimum{revocation: useCases.Revocation, logger: logger})
-	river.AddWorker(workers, &operationWatch{revocation: useCases.Revocation, logger: logger})
-	river.AddWorker(workers, &keycloakComparison{revocation: useCases.Revocation, logger: logger})
+// CommandsToKeycloak are the kinds of the jobs whose repeated commands to Keycloak Identity counts
+// (design section 12): those that send commands for one account or one login session, each run of
+// which after the first repeats them, and the comparison, which repeats the commands of every account
+// that it brings back to Identity's state.
+var CommandsToKeycloak = []string{
+	registration.Creation{}.Kind(), signin.LoginSessionDeletion{}.Kind(), revocation.KeycloakCommands{}.Kind(),
+	revocation.Comparison{}.Kind(),
+}
+
+// Repeated counts commands to Keycloak that a job of kind repeated.
+type Repeated func(ctx context.Context, kind string, commands int)
+
+// Register adds a worker for each of Identity's jobs to workers. Every worker logs a run that fails
+// with logger, inside the job's span, the operations' jobs log their acknowledgements and signals
+// with it, and repeated counts the commands that the jobs of CommandsToKeycloak repeat.
+func Register(workers *river.Workers, useCases UseCases, logger *slog.Logger, repeated Repeated) {
+	add(workers, logger, &deleteLoginSession{signIn: useCases.SignIn, repeated: repeated})
+	add(workers, logger, &sessionExpiry{signIn: useCases.SignIn})
+	add(workers, logger, &createAccount{registration: useCases.Registration, repeated: repeated})
+	add(workers, logger, &registrationExpiry{registration: useCases.Registration})
+	add(workers, logger, &keycloakCommands{revocation: useCases.Revocation, logger: logger, repeated: repeated})
+	add(workers, logger, &installMinimum{revocation: useCases.Revocation, logger: logger})
+	add(workers, logger, &operationWatch{revocation: useCases.Revocation, logger: logger})
+	add(workers, logger, &keycloakComparison{revocation: useCases.Revocation, logger: logger, repeated: repeated})
+}
+
+// add adds worker to workers, with a log line for each of its runs that fails.
+func add[T river.JobArgs](workers *river.Workers, logger *slog.Logger, worker river.Worker[T]) {
+	river.AddWorker(workers, river.Worker[T](logged[T]{Worker: worker, logger: logger}))
+}
+
+// logged is a worker whose failed run is a log line that Identity writes inside the job's span, so
+// that the line carries the run's trace identifier and the error can be found from the trace. River
+// reports the same failure in a line of its own, outside the span.
+type logged[T river.JobArgs] struct {
+	river.Worker[T]
+	logger *slog.Logger
+}
+
+func (w logged[T]) Work(ctx context.Context, job *river.Job[T]) error {
+	err := w.Worker.Work(ctx, job)
+	if err != nil {
+		w.logger.WarnContext(ctx, "a job's run failed", "job_kind", job.Kind, "job_id", job.ID, "attempt", job.Attempt, "error", err)
+	}
+	return err
 }
 
 // commandTimeout bounds a job that calls out: one that sends commands to Keycloak, or that installs a
 // minimum in a registered domain service.
 const commandTimeout = 30 * time.Second
 
+// repeats counts a run of job that repeats its commands to Keycloak: every attempt after the first.
+func repeats[T river.JobArgs](ctx context.Context, repeated Repeated, job *river.Job[T]) {
+	if job.Attempt > 1 {
+		repeated(ctx, job.Kind, 1)
+	}
+}
+
 type deleteLoginSession struct {
 	river.WorkerDefaults[signin.LoginSessionDeletion]
-	signIn signin.Service
+	signIn   signin.Service
+	repeated Repeated
 }
 
 func (w *deleteLoginSession) Timeout(*river.Job[signin.LoginSessionDeletion]) time.Duration {
@@ -51,6 +93,7 @@ func (w *deleteLoginSession) Timeout(*river.Job[signin.LoginSessionDeletion]) ti
 }
 
 func (w *deleteLoginSession) Work(ctx context.Context, job *river.Job[signin.LoginSessionDeletion]) error {
+	repeats(ctx, w.repeated, job)
 	return w.signIn.DeleteLoginSession(ctx, job.Args)
 }
 
@@ -66,6 +109,7 @@ func (w *sessionExpiry) Work(ctx context.Context, _ *river.Job[signin.SessionExp
 type createAccount struct {
 	river.WorkerDefaults[registration.Creation]
 	registration registration.Service
+	repeated     Repeated
 }
 
 func (w *createAccount) Timeout(*river.Job[registration.Creation]) time.Duration {
@@ -75,6 +119,7 @@ func (w *createAccount) Timeout(*river.Job[registration.Creation]) time.Duration
 // Work creates the account of one request. An address that Keycloak refuses is cancelled, because
 // repeating it cannot help.
 func (w *createAccount) Work(ctx context.Context, job *river.Job[registration.Creation]) error {
+	repeats(ctx, w.repeated, job)
 	err := w.registration.Create(ctx, job.Args)
 	if errors.Is(err, registration.ErrRefused) {
 		return river.JobCancel(err)
@@ -109,6 +154,7 @@ type keycloakCommands struct {
 	river.WorkerDefaults[revocation.KeycloakCommands]
 	revocation revocation.Service
 	logger     *slog.Logger
+	repeated   Repeated
 }
 
 func (w *keycloakCommands) Timeout(*river.Job[revocation.KeycloakCommands]) time.Duration {
@@ -120,6 +166,7 @@ func (w *keycloakCommands) NextRetry(job *river.Job[revocation.KeycloakCommands]
 }
 
 func (w *keycloakCommands) Work(ctx context.Context, job *river.Job[revocation.KeycloakCommands]) error {
+	repeats(ctx, w.repeated, job)
 	succeeded, err := w.revocation.Commands(ctx, job.Args)
 	if succeeded {
 		w.logger.InfoContext(ctx, "the operation succeeded", "operation", job.Args.Operation)
@@ -182,6 +229,7 @@ type keycloakComparison struct {
 	river.WorkerDefaults[revocation.Comparison]
 	revocation revocation.Service
 	logger     *slog.Logger
+	repeated   Repeated
 }
 
 // comparisonTimeout bounds one comparison, which pages through every account of the realm.
@@ -191,11 +239,12 @@ func (w *keycloakComparison) Timeout(*river.Job[revocation.Comparison]) time.Dur
 	return comparisonTimeout
 }
 
-// Work compares Keycloak's accounts with Identity's principals, and warns when it changed accounts that
-// differed.
-func (w *keycloakComparison) Work(ctx context.Context, _ *river.Job[revocation.Comparison]) error {
+// Work compares Keycloak's accounts with Identity's principals. When it changed accounts that differed,
+// the two stores had drifted: it warns, and counts the commands that it repeated, one for each account.
+func (w *keycloakComparison) Work(ctx context.Context, job *river.Job[revocation.Comparison]) error {
 	changed, err := w.revocation.Compare(ctx)
 	if changed > 0 {
+		w.repeated(ctx, job.Kind, changed)
 		w.logger.WarnContext(ctx, "the comparison with Keycloak changed accounts that differed from Identity's state", "accounts", changed)
 	}
 	return err

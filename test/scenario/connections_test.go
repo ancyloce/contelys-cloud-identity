@@ -1,0 +1,133 @@
+//go:build scenario
+
+package scenario
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+)
+
+// An instance opens at most 10 connections to its database, the provisional budget of ADR 0036: on a
+// host of any size, whatever the address of its database asks for and however many requests arrive
+// together. It uses the whole budget before a request waits for a connection, and a request that
+// waits is answered once one is free. A transaction that holds the table of registration requests
+// keeps the registration of each address waiting on its connection, so more registrations at once
+// than the budget fill the pool.
+func TestAnInstanceKeepsToTenDatabaseConnections(t *testing.T) {
+	const budget, together = 10, 16
+	ctx := context.Background()
+	k := startKeycloak(t)
+	database := sharedPostgres.database(t)
+	// An address that asks for a larger pool gets the budget all the same.
+	instance := startSignedInIdentity(t, k, database.url+"&pool_max_conns=50")
+
+	// River takes the connection on which it listens just after the instance reports ready. A
+	// registration whose account exists shows that River works its jobs, so the listener has its
+	// connection before the registrations below take the pool's.
+	first := newAddress("connections")
+	if answer, body := instance.register(t, first); answer.StatusCode != http.StatusAccepted {
+		t.Fatalf("the first registration: %s", describeAnswer(answer, body))
+	}
+	eventually(t, 30*time.Second, func() (bool, string) {
+		accounts := k.accounts(t, first)
+		return accounts == 1, fmt.Sprintf("the first registration gave %d accounts", accounts)
+	})
+
+	// The registrations end before the scenario does, also when it fails: closing the holder's
+	// connection, which is deferred later and so runs first, releases the table.
+	var waiting sync.WaitGroup
+	defer waiting.Wait()
+	holder, err := sharedPostgres.connect(ctx, database.name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer holder.Close(ctx)
+	hold, err := holder.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := hold.Exec(ctx, "LOCK TABLE registration_request IN ACCESS EXCLUSIVE MODE"); err != nil {
+		t.Fatal(err)
+	}
+	// This process connects as the administrator, so the connections of the role identity to the
+	// scenario's database are the instance's. A second connection counts them, because PostgreSQL
+	// shows a transaction the activity of its first look for as long as it lasts.
+	watcher, err := sharedPostgres.connect(ctx, database.name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer watcher.Close(ctx)
+	held := func() int {
+		t.Helper()
+		var connections int
+		if err := watcher.QueryRow(ctx, "SELECT count(*) FROM pg_stat_activity WHERE datname = $1 AND usename = 'identity'",
+			database.name).Scan(&connections); err != nil {
+			t.Fatal(err)
+		}
+		return connections
+	}
+
+	answers, bodies := make([]*http.Response, together), make([][]byte, together)
+	for i := range together {
+		waiting.Go(func() { answers[i], bodies[i] = instance.register(t, newAddress("connections")) })
+	}
+	most := 0
+	deadline := time.Now().Add(5 * time.Second)
+	for most < budget && time.Now().Before(deadline) {
+		time.Sleep(50 * time.Millisecond)
+		most = max(most, held())
+	}
+	// The registrations that found no connection keep asking for one: for half a second more, none is
+	// opened beyond the budget.
+	for range 10 {
+		time.Sleep(50 * time.Millisecond)
+		most = max(most, held())
+	}
+	switch {
+	case most > budget:
+		t.Errorf("the instance held %d connections under %d registrations at once, over the %d of ADR 0036", most, together, budget)
+	case most < budget:
+		t.Errorf("the instance held %d connections under %d registrations at once, and not the %d of its budget", most, together, budget)
+	}
+	if most != budget {
+		logActivity(ctx, t, watcher, database.name)
+	}
+
+	if err := hold.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	waiting.Wait()
+	for i, answer := range answers {
+		if answer == nil {
+			t.Errorf("registration %d, which waited for a connection, got no answer", i+1)
+		} else if answer.StatusCode != http.StatusAccepted {
+			t.Errorf("registration %d, which waited for a connection: %s, want 202", i+1, describeAnswer(answer, bodies[i]))
+		}
+	}
+}
+
+// logActivity writes what each of the instance's connections to the database name is doing, for the
+// reader of a failure.
+func logActivity(ctx context.Context, t *testing.T, watcher *pgx.Conn, name string) {
+	t.Helper()
+	rows, err := watcher.Query(ctx, "SELECT state, coalesce(wait_event, ''), left(query, 70) FROM pg_stat_activity WHERE datname = $1 AND usename = 'identity' ORDER BY backend_start", name)
+	if err != nil {
+		t.Log(err)
+		return
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var state, wait, query string
+		if err := rows.Scan(&state, &wait, &query); err != nil {
+			t.Log(err)
+			return
+		}
+		t.Logf("a connection of the instance: %s, waiting for %q: %s", state, wait, query)
+	}
+}

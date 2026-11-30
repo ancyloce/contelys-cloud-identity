@@ -2,10 +2,12 @@
 
 // Command lossy stands between Identity and Keycloak in scenario I03 (design section 13). It passes
 // every request on to Keycloak and every answer back, except the first creation of an account for each
-// address that begins with lost-: that creation reaches Keycloak, which creates the account, but its
-// answer never reaches Identity, whose connection is closed instead, as when the network drops the
-// answer. It serves TLS for the name in its certificate and trusts the run's certificate authority
-// for Keycloak's.
+// address that begins with lost- or with echoed-. Such a creation reaches Keycloak, which creates the
+// account. The answer to a lost- address never reaches Identity, whose connection is closed instead,
+// as when the network drops the answer. The answer to an echoed- address is 201 with a Location that
+// names no account and holds the address and the text of ECHO, as a broken proxy might answer, for the
+// scenario of redaction (design section 12). It serves TLS for the name in its certificate and trusts
+// the run's certificate authority for Keycloak's.
 package main
 
 import (
@@ -23,8 +25,8 @@ import (
 	"sync"
 )
 
-// lost finds an address of the scenario in the body of a creation.
-var lost = regexp.MustCompile(`"lost-[^"]+"`)
+// lost finds an address of the scenarios in the body of a creation.
+var lost = regexp.MustCompile(`"((?:lost|echoed)-[^"]+)"`)
 
 func main() {
 	authority, err := os.ReadFile("/certs/ca.crt")
@@ -57,7 +59,10 @@ func main() {
 			return
 		}
 		r.Body = io.NopCloser(bytes.NewReader(body))
-		address := lost.FindString(string(body))
+		address := ""
+		if found := lost.FindStringSubmatch(string(body)); found != nil {
+			address = found[1]
+		}
 		mu.Lock()
 		drop := address != "" && !seen[address]
 		seen[address] = true
@@ -69,6 +74,11 @@ func main() {
 		// The creation reaches Keycloak, and its answer is dropped.
 		recorder := &discard{header: http.Header{}}
 		proxy.ServeHTTP(recorder, r)
+		if strings.HasPrefix(address, "echoed-") {
+			w.Header().Set("Location", r.URL.Path+"/#"+address+" "+os.Getenv("ECHO"))
+			w.WriteHeader(http.StatusCreated)
+			return
+		}
 		log.Printf("dropped Keycloak's answer %d to the creation of %s", recorder.status, address)
 		connection, _, err := http.NewResponseController(w).Hijack()
 		if err == nil {

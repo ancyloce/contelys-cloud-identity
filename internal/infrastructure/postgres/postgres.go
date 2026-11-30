@@ -32,6 +32,15 @@ var migrations embed.FS
 // errNotMigrated is the readiness failure of an instance whose migrations are not applied yet.
 var errNotMigrated = errors.New("the migrations are not applied yet")
 
+// budget is the most connections that an instance opens to its database: the provisional budget of
+// the shared cluster (ADR 0036), on a host of any size. River listens for its jobs on listener
+// connections, one, which it takes out of the pool for good, so the pool holds that many fewer. The
+// outbox's active relay keeps one of the pool's, and the requests and River's jobs share the rest.
+const (
+	budget   = 10
+	listener = 1
+)
+
 // Database is Identity's database.
 type Database struct {
 	pool     *pgxpool.Pool
@@ -41,7 +50,8 @@ type Database struct {
 
 // Open prepares the pool for the database at url, without connecting yet. The password is never part
 // of url: each new connection reads it from passwordFile (ADR 0020), so that an instance whose
-// database or password is missing still starts and reports that it is not ready.
+// database or password is missing still starts and reports that it is not ready. The pool's size is
+// the instance's budget, whatever url asks for.
 func Open(url, passwordFile string) (*Database, error) {
 	config, err := pgxpool.ParseConfig(url)
 	if err != nil {
@@ -50,6 +60,7 @@ func Open(url, passwordFile string) (*Database, error) {
 	if config.ConnConfig.Password != "" {
 		return nil, errors.New("the database url holds a password: it comes from password_file")
 	}
+	config.MaxConns = budget - listener
 	config.BeforeConnect = func(_ context.Context, connection *pgx.ConnConfig) error {
 		password, err := os.ReadFile(passwordFile)
 		if err != nil {

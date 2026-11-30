@@ -130,6 +130,8 @@ func (r *registeredService) install(w http.ResponseWriter, request *http.Request
 		http.Error(w, "no instance of Identity is trusted", http.StatusServiceUnavailable)
 		return
 	}
+	// What Identity sends is what the shared operation's contract takes (ticket T21).
+	checkCall(request)
 	barrier.Handler(r.pool, verifier).ServeHTTP(w, request)
 }
 
