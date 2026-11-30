@@ -405,6 +405,8 @@ func (k *keycloak) realmClient(t *testing.T, clientID string) realmClient {
 // further settings of extra, and returns its identifier.
 func (k *keycloak) createAccount(t *testing.T, address string, extra map[string]any) string {
 	t.Helper()
+	learn("address", address)
+	learn("name", "A Person")
 	account := map[string]any{
 		"username": address, "email": address, "enabled": true, "emailVerified": true,
 		"attributes": map[string][]string{"name": {"A Person"}},

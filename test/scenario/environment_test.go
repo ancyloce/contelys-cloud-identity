@@ -108,6 +108,12 @@ func runWith(m *testing.M) (int, error) {
 		return 0, fmt.Errorf("the registered domain service: %w", err)
 	}
 	defer registered.close()
+	if err = loadContracts(); err != nil {
+		return 0, fmt.Errorf("the shared contracts: %w", err)
+	}
+	if traces, err = startTraceReceiver(); err != nil {
+		return 0, fmt.Errorf("the receiver of the spans: %w", err)
+	}
 	err = startKafka(ctx)
 	defer func() { _ = testcontainers.TerminateContainer(kafkaContainer) }()
 	if err != nil {
@@ -120,6 +126,17 @@ func runWith(m *testing.M) (int, error) {
 	}
 	code := m.Run()
 	stopKeycloak()
+	// Every answer of the run is one that Identity's contract gives its operation, and every call of
+	// the shared operation one that its contract takes (design section 13).
+	if found := breaches(); len(found) > 0 {
+		fmt.Fprintf(os.Stderr, "Identity broke a contract %d times:\n%s\n", len(found), strings.Join(found, "\n"))
+		code = max(code, 1)
+	}
+	// The sample of the whole run holds no personal data and no credential (design section 12).
+	if found := violations(); len(found) > 0 {
+		fmt.Fprintf(os.Stderr, "the sample of the run holds what it must not, %d times:\n%s\n", len(found), strings.Join(found, "\n"))
+		code = max(code, 1)
+	}
 	return code, nil
 }
 
@@ -402,11 +419,13 @@ kafka:
 edge:
   internal_url: %[22]s
 access_files: %[2]s/%[19]s
+telemetry:
+  collector_url: %[23]s
 secret_digests:
 %[20]s`, in.revision, inputsDir, identityCertificate, identityKey, trustStore, in.databaseURL, databasePassword,
 		in.keys.internal, in.keys.workload, applicationOrigin, authenticationHostname, keycloakName, realmName,
 		identityClientID, keycloakSecret, adminClientID, keycloakAdminSecret, kafkaName, accessFiles, digests.String(), published.String(),
-		registered.address())))
+		registered.address(), traces.url())))
 }
 
 // digest is the digest of a deployable's secret that Identity's configuration holds: SHA-256 in
@@ -457,10 +476,12 @@ func (in *inputs) remove(t *testing.T, name string) {
 	}
 }
 
-// identity is one running Identity instance, with the inputs that it mounts.
+// identity is one running Identity instance, with the inputs that it mounts, and whether the scenario
+// stopped it.
 type identity struct {
 	container *testcontainers.DockerContainer
 	inputs    *inputs
+	stopped   bool
 }
 
 // startIdentity starts an Identity instance that mounts in, and waits until it is live, which says
@@ -491,7 +512,10 @@ func startIdentity(t *testing.T, in *inputs) *identity {
 	if err != nil {
 		t.Fatalf("start Identity: %v", err)
 	}
-	return &identity{container: c.(*testcontainers.DockerContainer), inputs: in}
+	instance := &identity{container: c.(*testcontainers.DockerContainer), inputs: in}
+	// The instance's log and metrics join the run's sample before its container is removed.
+	t.Cleanup(func() { sampleInstance(t, instance) })
+	return instance
 }
 
 // stop stops the instance as a rolling restart does, with SIGTERM, and leaves the container to the
@@ -499,6 +523,7 @@ func startIdentity(t *testing.T, in *inputs) *identity {
 func (i *identity) stop(t *testing.T) {
 	t.Helper()
 	timeout := 15 * time.Second
+	i.stopped = true
 	if err := i.container.Stop(context.Background(), &timeout); err != nil {
 		t.Fatalf("stop Identity: %v", err)
 	}
@@ -551,7 +576,7 @@ func (i *identity) client(certificate *tls.Certificate) *http.Client {
 		config.Certificates = []tls.Certificate{*certificate}
 	}
 	return &http.Client{
-		Transport: &http.Transport{TLSClientConfig: config},
+		Transport: observing{next: &http.Transport{TLSClientConfig: config}},
 		Timeout:   10 * time.Second,
 		// A redirect is an answer of Identity's to look at, not to follow.
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
