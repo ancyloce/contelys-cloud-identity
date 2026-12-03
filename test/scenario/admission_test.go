@@ -69,7 +69,8 @@ func TestARequestFromAnotherOriginIsRefused(t *testing.T) {
 
 // A session whose principal is not active is refused with 403, even before its sessions end. The
 // operator commands end every session of the principal in the same transaction (design section 07),
-// so their own scenarios see 401, and only the database can leave such a session live for this one.
+// so their own scenarios see 401. Only the database can leave such a session live for this one: it is a
+// state that no seam can cause, which a scenario may write (Identity ADR 0009).
 func TestAPrincipalThatIsNotActiveIsRefused(t *testing.T) {
 	k := startKeycloak(t)
 	database := sharedPostgres.database(t)

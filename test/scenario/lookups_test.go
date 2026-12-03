@@ -37,12 +37,14 @@ func TestALookupAnswersEachIdentifierOnce(t *testing.T) {
 	k := startKeycloak(t)
 	database := sharedPostgres.database(t)
 	instance := startSignedInIdentity(t, k, database.url)
+	registered.trust(t, instance)
 	active, disabled, erased := instance.signIn(t, k), instance.signIn(t, k), instance.signIn(t, k)
-	// The database stands in for a disable and an erasure, as advance stands in for the clock, so that the
-	// lookup's scenario needs no registered domain service; the operator commands have scenarios of their
-	// own.
-	database.exec(t, "UPDATE principal SET state = 'disabled' WHERE id = $1", disabled.principal)
-	database.exec(t, "UPDATE principal SET state = 'erased', name = NULL, address = NULL WHERE id = $1", erased.principal)
+	// The operator commands disable and erase, as an operator does (Identity ADR 0009). A disabled principal
+	// is answered as disabled once its command has recorded the operation; an erased one loses its name and
+	// address only when the erasure has succeeded.
+	instance.operate(t, "disable", disabled.principal)
+	erase := instance.operate(t, "erase", erased.principal)
+	eventually(t, 3*time.Minute, func() (bool, string) { return succeeded(instance, erase), "the erasure has not succeeded" })
 	unknown := "unknown-" + rand.Text()
 
 	answer, body := instance.lookUp(t, instance.workloadToken(t, "organization-access", "identity"),

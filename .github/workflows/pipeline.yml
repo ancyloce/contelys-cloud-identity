@@ -1,16 +1,25 @@
 # Identity's pipeline (repository layout standard, Independence rule 4). Every run checks Identity inside
 # the parent repository, with its submodules and Identity's submodule at the commit under test. A push
 # to main runs lint, test and image. A pull request also runs contract-test and scenario-test from the
-# parent checkout, where the shared contracts are mounted beside Identity (ticket T21).
+# parent checkout, where the shared contracts are mounted beside Identity (ticket T21). A version is cut
+# by hand, as Edge's is: run this workflow on main with the version, and it runs every check, pushes the
+# image that the checks built and tags the commit (the layout standard: "Its pipeline creates the version
+# tag").
 name: pipeline
 
 on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: The version to cut, as <major>.<minor>.<patch>
+        required: true
 
 jobs:
   check:
+    if: github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -55,3 +64,69 @@ jobs:
         run: |
           npx nx run identity:contract-test
           npx nx run identity:scenario-test
+
+  release:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    concurrency: release
+    permissions:
+      contents: write
+      packages: write
+    env:
+      VERSION: ${{ inputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: The version is new and cut from main
+        run: |
+          [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || { echo "::error::$VERSION is not <major>.<minor>.<patch>"; exit 1; }
+          [ "$GITHUB_REF" = refs/heads/main ] || { echo "::error::a version is cut from main"; exit 1; }
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/v$VERSION" --silent 2>/dev/null; then
+            echo "::error::v$VERSION exists already"; exit 1
+          fi
+      # The same checkout as the check above: contract-test reads the tags.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ github.repository_owner }}/contelys-cloud
+          fetch-depth: 0
+          submodules: true
+          persist-credentials: false
+      - name: Identity at the commit under test
+        run: |
+          git -C services/identity fetch --tags origin "$GITHUB_SHA"
+          git -C services/identity checkout --detach FETCH_HEAD
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: npm
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: services/identity/go.mod
+          cache-dependency-path: services/identity/go.sum
+      # Every check of a pull request, on the image that becomes the version's image.
+      - name: Checks
+        env:
+          NX_NO_CLOUD: "true"
+        run: |
+          npm ci
+          npx nx run identity:lint
+          npx nx run identity:test
+          npx nx run identity:image
+          npx nx run identity:contract-test
+          npx nx run identity:scenario-test
+      # Until the organization exists, the image goes to the registry of the account that holds the
+      # repositories, and the version manifest pins it by digest, as Edge's does.
+      - name: Push the image and tag the commit
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/identity:v$VERSION"
+          echo "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          docker tag contelys/identity "$image"
+          docker push "$image"
+          digest=$(docker inspect --format '{{index .RepoDigests 0}}' "$image")
+          gh api "repos/$GITHUB_REPOSITORY/git/refs" -f "ref=refs/tags/v$VERSION" -f "sha=$GITHUB_SHA" --silent
+          {
+            echo "### Identity v$VERSION"
+            echo
+            echo "Image: \`$digest\`"
+            echo
+            echo "For the version manifest: \`identity: {version: v$VERSION, digest: \"${digest#*@}\"}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
