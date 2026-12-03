@@ -346,7 +346,7 @@ func serve(ctx context.Context, args []string, out io.Writer) int {
 		defer cancel()
 		_ = shutdown(flushing)
 	}()
-	report, err := newSignals(slug)
+	ownSignals, err := newSignals(slug)
 	if err != nil {
 		logger.Error("the signals could not be set up", "error", err)
 		return 1
@@ -398,15 +398,13 @@ func serve(ctx context.Context, args []string, out io.Writer) int {
 		logger.Error("the access files were refused", "error", err)
 		return 1
 	}
-	if err := report.observe(database, installed.registered); err != nil {
-		logger.Error("the signals could not be set up", "error", err)
-		return 1
-	}
 	workloads := issuing.Workloads{Signer: keys, Secrets: values.SecretDigests, Permits: installed.permits, Now: time.Now}
 	// A browser's Origin never ends with a slash.
 	applicationOrigin := strings.TrimSuffix(values.ApplicationOrigin, "/")
 	// Identity trusts only the installation's certificate authority (ADR 0039).
-	keycloakClient := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: authority}}, Timeout: keycloakTimeout}
+	keycloakClient := &http.Client{
+		Transport: ownSignals.keycloakTransport(&http.Transport{TLSClientConfig: &tls.Config{RootCAs: authority}}, keycloakTimeout),
+	}
 	authorizationServer := keycloak.New(keycloak.Settings{
 		PublicURL:        values.Keycloak.PublicURL,
 		InternalURL:      values.Keycloak.InternalURL,
@@ -445,6 +443,10 @@ func serve(ctx context.Context, args []string, out io.Writer) int {
 		logger.Error("the jobs could not be set up", "error", err)
 		return 1
 	}
+	if err := ownSignals.observe(database, jobsClient, installed.registered); err != nil {
+		logger.Error("the signals could not be set up", "error", err)
+		return 1
+	}
 	// In the VM profile the relay and the reading of the own topic reach Kafka over TLS, each broker
 	// verified for the name in its address (design section 12).
 	var kafkaTLS *tls.Config
@@ -477,7 +479,7 @@ func serve(ctx context.Context, args []string, out io.Writer) int {
 		},
 		Issuer: authorizationServer.Issuer(), Now: time.Now,
 	}
-	jobs.Register(workers, jobs.UseCases{SignIn: signIn, Registration: registering, Revocation: revoking}, logger, report.repeatedCommands)
+	jobs.Register(workers, jobs.UseCases{SignIn: signIn, Registration: registering, Revocation: revoking}, logger, ownSignals.repeatedCommands)
 	// The reading of Identity's own topic comes before River's jobs and the relay start: a job that
 	// raised a principal's revision first would make the reading skip that principal's events, and a
 	// relay that published first would move the positions past events not read yet (Identity ADR 0008).
@@ -525,11 +527,12 @@ func serve(ctx context.Context, args []string, out io.Writer) int {
 		Principals:   principals.Service{Store: database.Principals()},
 		KeySet:       issuing.KeySet{Signer: keys},
 		Workloads:    workloads,
-		SignedIn:     report.signedIn,
+		SignedIn:     ownSignals.signedIn,
 		Logger:       logger,
-	}, verifier, report.scrape,
-		// Readiness says that Identity can decide admission (design section 12). Whether the relay
-		// publishes is a signal that does not take the instance out of routing.
+	}, verifier, ownSignals.scrape,
+		// Readiness says that Identity can decide admission (design section 12). Whether Keycloak
+		// answers and whether the jobs run are series of the signals, and whether the relay publishes
+		// is a check that does not take the instance out of routing.
 		health.Check{Name: "database", Required: true, Run: database.Check},
 		health.Check{Name: "signing-keys", Required: true, Run: keys.Check},
 		// Admission reopens only once every revocation that the topic records is re-applied.

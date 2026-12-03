@@ -46,21 +46,21 @@ func (q *Queries) CountMissingAcknowledgements(ctx context.Context) ([]CountMiss
 
 const readState = `-- name: ReadState :one
 SELECT
-    (SELECT count(*) FROM session WHERE ended_at IS NULL) AS live_sessions,
+    (SELECT count(*) FROM session WHERE ended_at IS NULL) AS sessions,
     COALESCE((SELECT EXTRACT(EPOCH FROM now() - min(started_at)) FROM operation WHERE state = 'in_progress'), 0)::float8 AS oldest_operation_seconds
 `
 
 type ReadStateRow struct {
-	LiveSessions           int64
+	Sessions               int64
 	OldestOperationSeconds float64
 }
 
 // What Identity's signals report of the database (design section 12): the sessions that have not
 // ended, and the age in seconds of the oldest operation in progress, or 0 without one. Both reads use
-// the partial indexes on live sessions and on operations in progress.
+// the partial indexes on the sessions that have not ended and on operations in progress.
 func (q *Queries) ReadState(ctx context.Context) (ReadStateRow, error) {
 	row := q.db.QueryRow(ctx, readState)
 	var i ReadStateRow
-	err := row.Scan(&i.LiveSessions, &i.OldestOperationSeconds)
+	err := row.Scan(&i.Sessions, &i.OldestOperationSeconds)
 	return i, err
 }

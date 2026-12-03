@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/pressly/goose/v3"
@@ -33,13 +34,17 @@ var migrations embed.FS
 var errNotMigrated = errors.New("the migrations are not applied yet")
 
 // budget is the most connections that an instance opens to its database: the provisional budget of
-// the shared cluster (ADR 0036), on a host of any size. River listens for its jobs on listener
-// connections, one, which it takes out of the pool for good, so the pool holds that many fewer. The
-// outbox's active relay keeps one of the pool's, and the requests and River's jobs share the rest.
+// the shared cluster (ADR 0036), on a host of any size. River listens for its jobs on
+// riverListenerConnections, one, which it takes out of the pool for good, so the pool holds that many
+// fewer. The outbox's active relay keeps one of the pool's, and the requests and River's jobs share the
+// rest.
 const (
-	budget   = 10
-	listener = 1
+	budget                   = 10
+	riverListenerConnections = 1
 )
+
+// poolSizeParameter is the parameter of a database address that sets the size of pgx's pool.
+const poolSizeParameter = "pool_max_conns"
 
 // Database is Identity's database.
 type Database struct {
@@ -51,16 +56,26 @@ type Database struct {
 // Open prepares the pool for the database at url, without connecting yet. The password is never part
 // of url: each new connection reads it from passwordFile (ADR 0020), so that an instance whose
 // database or password is missing still starts and reports that it is not ready. The pool's size is
-// the instance's budget, whatever url asks for.
+// the instance's budget, so a url that sets it is refused.
 func Open(url, passwordFile string) (*Database, error) {
+	// pgxpool takes the pool's size out of the parameters that pgconn parses, from any form of the
+	// address, encoded or not, and from a service file alike, so they are read first as pgconn gives
+	// them.
+	parameters, err := pgconn.ParseConfig(url)
+	if err != nil {
+		return nil, fmt.Errorf("the database url: %w", err)
+	}
+	if parameters.Password != "" {
+		return nil, errors.New("the database url holds a password: it comes from password_file")
+	}
+	if _, set := parameters.RuntimeParams[poolSizeParameter]; set {
+		return nil, fmt.Errorf("the database url sets %s: an instance opens %d connections at most (ADR 0036)", poolSizeParameter, budget)
+	}
 	config, err := pgxpool.ParseConfig(url)
 	if err != nil {
 		return nil, fmt.Errorf("the database url: %w", err)
 	}
-	if config.ConnConfig.Password != "" {
-		return nil, errors.New("the database url holds a password: it comes from password_file")
-	}
-	config.MaxConns = budget - listener
+	config.MaxConns = budget - riverListenerConnections
 	config.BeforeConnect = func(_ context.Context, connection *pgx.ConnConfig) error {
 		password, err := os.ReadFile(passwordFile)
 		if err != nil {

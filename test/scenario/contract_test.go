@@ -133,7 +133,7 @@ func TestIdentityAnswersAsItsContractSays(t *testing.T) {
 	expect := func(what string, answer *http.Response, body []byte, status int) {
 		t.Helper()
 		if answer.StatusCode != status {
-			t.Errorf("%s answered %d %s, want %d", what, answer.StatusCode, body, status)
+			t.Errorf("%s answered %s, want %d", what, describeAnswer(answer, body), status)
 		}
 	}
 	asJSON := http.Header{"Content-Type": {"application/json"}}

@@ -24,11 +24,15 @@ type UseCases struct {
 	Revocation   revocation.Service
 }
 
-// CommandsToKeycloak are the kinds of the jobs whose repeated commands to Keycloak Identity counts
+// KindKey is the key of a job's kind in Identity's log lines and the label of it in Identity's
+// signals. The label job is Prometheus's own, of the target that it scrapes.
+const KindKey = "job_kind"
+
+// KeycloakCommandKinds are the kinds of the jobs whose repeated commands to Keycloak Identity counts
 // (design section 12): those that send commands for one account or one login session, each run of
 // which after the first repeats them, and the comparison, which repeats the commands of every account
 // that it brings back to Identity's state.
-var CommandsToKeycloak = []string{
+var KeycloakCommandKinds = []string{
 	registration.Creation{}.Kind(), signin.LoginSessionDeletion{}.Kind(), revocation.KeycloakCommands{}.Kind(),
 	revocation.Comparison{}.Kind(),
 }
@@ -38,7 +42,7 @@ type Repeated func(ctx context.Context, kind string, commands int)
 
 // Register adds a worker for each of Identity's jobs to workers. Every worker logs a run that fails
 // with logger, inside the job's span, the operations' jobs log their acknowledgements and signals
-// with it, and repeated counts the commands that the jobs of CommandsToKeycloak repeat.
+// with it, and repeated counts the commands that the jobs of KeycloakCommandKinds repeat.
 func Register(workers *river.Workers, useCases UseCases, logger *slog.Logger, repeated Repeated) {
 	add(workers, logger, &deleteLoginSession{signIn: useCases.SignIn, repeated: repeated})
 	add(workers, logger, &sessionExpiry{signIn: useCases.SignIn})
@@ -66,7 +70,7 @@ type logged[T river.JobArgs] struct {
 func (w logged[T]) Work(ctx context.Context, job *river.Job[T]) error {
 	err := w.Worker.Work(ctx, job)
 	if err != nil {
-		w.logger.WarnContext(ctx, "a job's run failed", "job_kind", job.Kind, "job_id", job.ID, "attempt", job.Attempt, "error", err)
+		w.logger.WarnContext(ctx, "a job's run failed", KindKey, job.Kind, "job_id", job.ID, "attempt", job.Attempt, "error", err)
 	}
 	return err
 }
@@ -195,7 +199,7 @@ func (w *installMinimum) Work(ctx context.Context, job *river.Job[revocation.Ins
 		return err
 	}
 	w.logger.InfoContext(ctx, "a registered domain service acknowledged the minimum authority version",
-		"operation", job.Args.Operation, "service", job.Args.Service)
+		"operation", job.Args.Operation, "deployable", job.Args.Service)
 	if succeeded {
 		w.logger.InfoContext(ctx, "the operation succeeded", "operation", job.Args.Operation)
 	}

@@ -5,8 +5,11 @@ package scenario
 import (
 	"context"
 	"crypto/rand"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/hex"
+	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -15,6 +18,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -26,14 +30,18 @@ import (
 
 // The names of the series that Prometheus reads from an instance (design section 12). The latency of
 // the authentication endpoint and its answers by status are the histogram of OpenTelemetry's
-// conventions for an HTTP server (ADR 0026), with the route and the status as labels.
+// conventions for an HTTP server (ADR 0026), with the route and the status as labels: requestCount
+// counts the answers, and requestBucket the answers within each bound.
 const (
-	requestDuration        = "http_server_request_duration_seconds_count"
+	requestCount           = "http_server_request_duration_seconds_count"
+	requestBucket          = "http_server_request_duration_seconds_bucket"
 	signIns                = "identity_sign_ins_total"
-	liveSessions           = "identity_session_live"
+	sessions               = "identity_sessions"
 	oldestOperation        = "identity_operation_oldest_age_seconds"
 	missingAcknowledgement = "identity_operation_acknowledgements_missing"
 	repeatedCommands       = "identity_keycloak_commands_repeated_total"
+	failedKeycloakCalls    = "identity_keycloak_calls_failed_total"
+	oldestDueJob           = "identity_jobs_oldest_due_age_seconds"
 	outboxLag              = "outbox_lag_seconds"
 )
 
@@ -41,10 +49,11 @@ const (
 const authenticationRoute = `http_route="` + authenticationPath + `"`
 
 // Identity reports the signals of design section 12 (ticket T20): the answers of the authentication
-// endpoint by status, with their latency, the sign-ins and their failures, the live sessions, the age
-// of the oldest operation in progress, the acknowledgements still missing, by the registered domain
-// service that owes them, and the lag of the outbox. Every alert rule reads a series that the instance
-// reports.
+// endpoint by status, with their latency, the sign-ins and their failures, the sessions that have not
+// ended, the age of the oldest operation in progress, the acknowledgements still missing, by the
+// registered domain service that owes them, the calls to Keycloak that failed, none while Keycloak
+// answers, how long the oldest due job has waited, and the lag of the outbox. Every alert rule reads a
+// series that the instance reports.
 func TestIdentityReportsItsSignals(t *testing.T) {
 	k := startKeycloak(t)
 	instance := startSignedInIdentity(t, k, sharedPostgres.create(t))
@@ -52,41 +61,45 @@ func TestIdentityReportsItsSignals(t *testing.T) {
 
 	browser := instance.signIn(t, k)
 	if _, answer, body := instance.authenticate(t, ""); answer.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("a request without a cookie answered %d %s, want 401", answer.StatusCode, body)
+		t.Fatalf("a request without a cookie answered %s, want 401", describeAnswer(answer, body))
 	}
 	failed := instance.complete(t, &url.URL{Path: "/api/identity/v1/session/callback", RawQuery: "state=" + rand.Text() + "&code=" + rand.Text()}, rand.Text())
 	if failed.answer.StatusCode != http.StatusBadRequest {
-		t.Fatalf("a callback without an attempt answered %d %s, want 400", failed.answer.StatusCode, failed.body)
+		t.Fatalf("a callback without an attempt answered %s, want 400", describeAnswer(failed.answer, failed.body))
 	}
 
 	instance.reports(t, "after a sign-in, a failed sign-in and two requests", map[string]float64{
-		requestDuration + "{" + authenticationRoute + `,http_response_status_code="200"}`: 1,
-		requestDuration + "{" + authenticationRoute + `,http_response_status_code="401"}`: 1,
-		signIns + `{outcome="completed"}`:                                                 1,
-		signIns + `{outcome="failed"}`:                                                    1,
-		liveSessions:                                                                      1,
-		oldestOperation:                                                                   0,
-		missingAcknowledgement + `{service="` + registeredSlug + `"}`:                     0,
-		outboxLag: 0,
+		requestCount + "{" + authenticationRoute + `,http_response_status_code="200"}`: 1,
+		requestCount + "{" + authenticationRoute + `,http_response_status_code="401"}`: 1,
+		signIns + `{outcome="completed"}`:                                              1,
+		signIns + `{outcome="failed"}`:                                                 1,
+		sessions:                                                                       1,
+		oldestOperation:                                                                0,
+		missingAcknowledgement + `{deployable="` + registeredSlug + `"}`:               0,
+		failedKeycloakCalls:                                                            0,
+		outboxLag:                                                                      0,
 	})
+	if _, found := series(instance.scrape(t), oldestDueJob); !found {
+		t.Errorf("the instance does not report %s", oldestDueJob)
+	}
 
 	registered.stop(t)
 	operation := instance.operate(t, "disable", browser.principal)
 	eventually(t, time.Minute, func() (bool, string) {
 		text := instance.scrape(t)
 		age, _ := series(text, oldestOperation)
-		missing, _ := series(text, missingAcknowledgement, `service="`+registeredSlug+`"`)
-		live, _ := series(text, liveSessions)
-		return age > 0 && missing == 1 && live == 0,
+		missing, _ := series(text, missingAcknowledgement, `deployable="`+registeredSlug+`"`)
+		sessionCount, _ := series(text, sessions)
+		return age > 0 && missing == 1 && sessionCount == 0,
 			"the instance reports the oldest operation's age " + strconv.FormatFloat(age, 'f', 1, 64) + ", " +
-				strconv.FormatFloat(missing, 'f', 0, 64) + " missing acknowledgements and " + strconv.FormatFloat(live, 'f', 0, 64) + " live sessions"
+				strconv.FormatFloat(missing, 'f', 0, 64) + " missing acknowledgements and " + strconv.FormatFloat(sessionCount, 'f', 0, 64) + " sessions"
 	})
 
 	// Every series that an alert rule reads is one that the instance reports, and the histogram has
 	// buckets at 100 ms, where the rule on the latency warns, and at the endpoint's deadline of 250 ms.
 	text := instance.scrape(t)
 	for _, bound := range []string{"0.1", "0.25"} {
-		if _, found := series(text, "http_server_request_duration_seconds_bucket", authenticationRoute, `le="`+bound+`"`); !found {
+		if _, found := series(text, requestBucket, authenticationRoute, `le="`+bound+`"`); !found {
 			t.Errorf("the latency of the authentication endpoint has no bucket at %s s", bound)
 		}
 	}
@@ -103,7 +116,8 @@ func TestIdentityReportsItsSignals(t *testing.T) {
 // A command to Keycloak that fails is repeated, and Identity counts each repetition (design sections
 // 07 and 12, Identity ADR 0003). The instance holds a secret that the realm does not know, so the
 // creation of an account fails and its job runs again. Identity logs the failed run inside the job's
-// span, so the line carries a trace identifier, by which the run's trace is found.
+// span, so the line carries a trace identifier, by which the run's trace is found. Keycloak answers
+// the refusal, so no call to it counts as failed.
 func TestIdentityCountsTheCommandsToKeycloakThatItRepeats(t *testing.T) {
 	startKeycloak(t)
 	instance := startIdentity(t, newInputs(t, sharedPostgres.create(t)))
@@ -114,7 +128,7 @@ func TestIdentityCountsTheCommandsToKeycloakThatItRepeats(t *testing.T) {
 	})
 
 	if answer, body := instance.register(t, newAddress("repeated")); answer.StatusCode != http.StatusAccepted {
-		t.Fatalf("the registration answered %d %s", answer.StatusCode, body)
+		t.Fatalf("the registration answered %s", describeAnswer(answer, body))
 	}
 	eventually(t, time.Minute, func() (bool, string) {
 		repeated, _ := series(instance.scrape(t), repeatedCommands, `job_kind="create_account"`)
@@ -122,6 +136,150 @@ func TestIdentityCountsTheCommandsToKeycloakThatItRepeats(t *testing.T) {
 	})
 	if !logged(instance.container, `"msg":"a job's run failed"`, `"job_kind":"create_account"`, `"trace_id":"`) {
 		t.Error("the failed run of the job is not logged with its trace identifier")
+	}
+	instance.reports(t, "after the refused commands", map[string]float64{failedKeycloakCalls: 0})
+}
+
+// Identity reports a Keycloak that does not answer, and jobs that wait (design section 12). The
+// instance's Keycloak takes every call and never answers it, so each call fails at its timeout of 5 s.
+// The creations of accounts of three times as many registrations as an instance has workers, ten, hold
+// every worker meanwhile, so the registrations after them wait, and the age of the oldest job whose
+// time has come grows.
+func TestIdentityReportsAKeycloakThatDoesNotAnswerAndJobsThatWait(t *testing.T) {
+	in := newInputs(t, sharedPostgres.create(t))
+	in.keycloak = startFakeKeycloak(t).url()
+	in.writeConfig(t)
+	instance := startIdentity(t, in)
+	instance.becomesReady(t, "before the registrations")
+
+	for range 30 {
+		if answer, body := instance.register(t, newAddress("waits")); answer.StatusCode != http.StatusAccepted {
+			t.Fatalf("a registration: %s", describeAnswer(answer, body))
+		}
+	}
+	eventually(t, time.Minute, func() (bool, string) {
+		text := instance.scrape(t)
+		failed, _ := series(text, failedKeycloakCalls)
+		age, _ := series(text, oldestDueJob)
+		return failed >= 1 && age >= 1,
+			fmt.Sprintf("the instance reports %.0f failed calls to Keycloak and an oldest due job of %.1f s", failed, age)
+	})
+}
+
+// Identity counts a call to Keycloak that got an answer of 5xx as failed, and not one that its caller
+// gave up (design section 12). Keycloak refuses every call but the exchange of a sign-in's code with
+// 401, which counts nothing, so the comparison that the instance runs at its start adds nothing. A
+// browser leaves its callback while Keycloak keeps the exchange of its code unanswered, and Identity
+// gives the exchange up with it. Then Keycloak answers the exchange of a second sign-in 503, and the
+// instance counts that one call.
+func TestIdentityCountsAFailedCallToKeycloakAndNotOneThatItsCallerGaveUp(t *testing.T) {
+	k := startFakeKeycloak(t)
+	k.others.Store(http.StatusUnauthorized)
+	in := newInputs(t, sharedPostgres.create(t))
+	in.keycloak = k.url()
+	in.writeConfig(t)
+	instance := startIdentity(t, in)
+	instance.becomesReady(t, "before the sign-ins")
+
+	leaving := instance.startSignIn(t, "/")
+	ctx, leave := context.WithCancel(context.Background())
+	defer leave()
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, instance.url(t, callbackOf(t, leaving).String()), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("Cookie", signInCookie+"="+leaving.cookie.Value)
+	left := make(chan struct{})
+	go func() {
+		defer close(left)
+		if answer, err := instance.client(nil).Do(request); err == nil {
+			_ = answer.Body.Close()
+		}
+	}()
+	eventually(t, 30*time.Second, func() (bool, string) {
+		return k.exchanges.Load() == 1, "the exchange of the leaving browser's code has not reached Keycloak"
+	})
+	leave()
+	<-left
+	eventually(t, 30*time.Second, func() (bool, string) {
+		return k.abandoned.Load() == 1, "Identity has not given up the exchange of the browser that left"
+	})
+
+	k.exchange.Store(http.StatusServiceUnavailable)
+	waiting := instance.startSignIn(t, "/")
+	completed := instance.complete(t, callbackOf(t, waiting), waiting.cookie.Value)
+	if completed.answer.StatusCode != http.StatusServiceUnavailable {
+		t.Errorf("the callback answered %s while Keycloak answered its exchange 503, want 503",
+			describeAnswer(completed.answer, completed.body))
+	}
+	instance.reports(t, "after Keycloak answered an exchange 503", map[string]float64{failedKeycloakCalls: 1})
+	if failed, _ := series(instance.scrape(t), failedKeycloakCalls); failed != 1 {
+		t.Errorf("the instance counts %.0f failed calls to Keycloak, want 1: the exchange that the browser gave up counts none", failed)
+	}
+}
+
+// callbackOf is the callback with which Keycloak returns the browser of the sign-in started, with a
+// code of its own.
+func callbackOf(t *testing.T, started signInStart) *url.URL {
+	t.Helper()
+	location, err := url.Parse(started.location)
+	if err != nil {
+		t.Fatal(err)
+	}
+	query := url.Values{"state": {location.Query().Get("state")}, "code": {rand.Text()}}
+	return &url.URL{Path: "/api/identity/v1/session/callback", RawQuery: query.Encode()}
+}
+
+// fakeKeycloak stands in for an instance's Keycloak at its internal address, over https with a
+// certificate of the run's authority, which an instance reaches through the host gateway. It answers
+// the exchange of a sign-in's code with the status exchange, and every other call with others. A
+// status of 0 answers nothing, as a Keycloak does that hangs, until Identity gives the call up. It
+// counts the exchanges that arrived and those that Identity gave up.
+type fakeKeycloak struct {
+	port                 int
+	exchange, others     atomic.Int32
+	exchanges, abandoned atomic.Int32
+}
+
+// startFakeKeycloak starts a fake Keycloak that answers no call until a scenario sets its statuses.
+func startFakeKeycloak(t *testing.T) *fakeKeycloak {
+	t.Helper()
+	_, _, certificate, err := ca.IssueCertificate(hostGateway)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener, err := net.Listen("tcp", "0.0.0.0:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	k := &fakeKeycloak{port: listener.Addr().(*net.TCPAddr).Port}
+	server := &http.Server{Handler: k, ReadHeaderTimeout: 5 * time.Second}
+	go func() {
+		_ = server.Serve(tls.NewListener(listener, &tls.Config{Certificates: []tls.Certificate{certificate}}))
+	}()
+	t.Cleanup(func() { _ = server.Close() })
+	return k
+}
+
+// url is the internal address of Keycloak that an instance's configuration names.
+func (k *fakeKeycloak) url() string {
+	return fmt.Sprintf("https://%s:%d", hostGateway, k.port)
+}
+
+func (k *fakeKeycloak) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	status := &k.others
+	exchange := strings.HasSuffix(r.URL.Path, "/protocol/openid-connect/token") && r.PostFormValue("grant_type") == "authorization_code"
+	if exchange {
+		status = &k.exchange
+		k.exchanges.Add(1)
+	}
+	if answer := status.Load(); answer != 0 {
+		w.WriteHeader(int(answer))
+		return
+	}
+	<-r.Context().Done()
+	if exchange {
+		k.abandoned.Add(1)
 	}
 }
 
@@ -155,7 +313,7 @@ func TestALogLineRedactsWhatAnErrorFromOutsideCarries(t *testing.T) {
 
 	address := newAddress("echoed")
 	if answer, body := instance.register(t, address); answer.StatusCode != http.StatusAccepted {
-		t.Fatalf("the registration answered %d %s", answer.StatusCode, body)
+		t.Fatalf("the registration answered %s", describeAnswer(answer, body))
 	}
 	const quoted = "named no account"
 	eventually(t, time.Minute, func() (bool, string) {
@@ -194,7 +352,7 @@ func TestALogLineOfARequestCarriesItsTraceIdentifier(t *testing.T) {
 	header := http.Header{"Content-Type": {"application/json"}, "Traceparent": {"00-" + id + "-0123456789abcdef-01"}}
 	header.Set("Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte("sites:"+rand.Text())))
 	if answer, body := instance.send(t, http.MethodPost, workloadTokensPath, header, []byte(`{"target":"projects"}`)); answer.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("a request with a wrong secret answered %d %s, want 401", answer.StatusCode, body)
+		t.Fatalf("a request with a wrong secret answered %s, want 401", describeAnswer(answer, body))
 	}
 	eventually(t, 30*time.Second, func() (bool, string) {
 		return logged(instance.container, `"msg":"a workload token was refused"`, `"trace_id":"`+id+`"`),
@@ -203,7 +361,7 @@ func TestALogLineOfARequestCarriesItsTraceIdentifier(t *testing.T) {
 	// protojson writes a trace identifier, which is bytes, in base64.
 	want := `"traceId":"` + base64.StdEncoding.EncodeToString(trace) + `"`
 	eventually(t, 30*time.Second, func() (bool, string) {
-		return sampleHolds("the spans", want), "no span of the request reached the Collector, which has received " +
+		return sampleHolds(spansOfRun, want), "no span of the request reached the Collector, which has received " +
 			strconv.Itoa(traces.received()) + " spans"
 	})
 }

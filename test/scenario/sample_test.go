@@ -57,7 +57,7 @@ type sampled struct {
 	source, text string
 }
 
-// sample is the run's sample, and logLines the log lines in it by their source.
+// sample is the run's sample, piece by piece.
 var sample struct {
 	sync.Mutex
 	pieces []sampled
