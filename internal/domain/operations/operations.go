@@ -1,8 +1,8 @@
 // Package operations is an operation on a whole principal (design sections 07 and 08): a disable, an
 // enable or an erasure, which an operator command records (Identity ADR 0007). It has one step for the
 // principal's account at Keycloak and one for each registered domain service that must acknowledge the
-// principal's minimum authority version (ADR 0050). An operation is in progress until every step is done, and a
-// step is repeated until it is done; nothing is taken off the list to finish an operation.
+// principal's minimum authority version (ADR 0050). An operation is in progress until every step is done, and
+// a step is repeated until it is done; nothing is taken off the list to finish an operation.
 package operations
 
 import (
