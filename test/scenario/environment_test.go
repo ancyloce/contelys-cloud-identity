@@ -301,6 +301,8 @@ type inputs struct {
 	// kafka is the configuration's section kafka, which reaches the run's broker without TLS unless a
 	// scenario gives another.
 	kafka string
+	// keycloak is Keycloak's internal address, the run's Keycloak unless a scenario gives another.
+	keycloak string
 }
 
 // keyFiles are the paths of signing keys in the inputs: the private key that signs each kind of token,
@@ -347,7 +349,7 @@ func newInputs(t *testing.T, databaseURL string) *inputs {
 	t.Helper()
 	in := &inputs{dir: t.TempDir(), databaseURL: databaseURL, revision: revision, secrets: map[string][]string{},
 		keys:  keyFiles{internal: internalSigningKey, workload: workloadSigningKey},
-		kafka: fmt.Sprintf("  brokers: [\"%s:9092\"]\n", kafkaName)}
+		kafka: fmt.Sprintf("  brokers: [\"%s:9092\"]\n", kafkaName), keycloak: "https://" + keycloakName + ":8443"}
 	for _, slug := range deployables {
 		in.secrets[slug] = []string{rand.Text()}
 	}
@@ -412,7 +414,7 @@ signing_keys:
 %[21]sapplication_origin: %[10]s
 keycloak:
   public_url: https://%[11]s
-  internal_url: https://%[12]s:8443
+  internal_url: %[12]s
   realm: %[13]s
   client_id: %[14]s
   client_secret_file: %[2]s/%[15]s
@@ -426,7 +428,7 @@ telemetry:
   collector_url: %[23]s
 secret_digests:
 %[20]s`, in.revision, inputsDir, identityCertificate, identityKey, trustStore, in.databaseURL, databasePassword,
-		in.keys.internal, in.keys.workload, applicationOrigin, authenticationHostname, keycloakName, realmName,
+		in.keys.internal, in.keys.workload, applicationOrigin, authenticationHostname, in.keycloak, realmName,
 		identityClientID, keycloakSecret, adminClientID, keycloakAdminSecret, in.kafka, accessFiles, digests.String(), published.String(),
 		registered.address(), traces.url())))
 }

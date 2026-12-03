@@ -297,7 +297,7 @@ func TestADisableDuringAProtectedWriteCompletesOnlyAfterTheAcknowledgement(t *te
 		return succeeded(instance, operation), "the operation has not succeeded"
 	})
 	if !logged(instance.container, `"msg":"a registered domain service acknowledged the minimum authority version"`,
-		`"operation":"`+operation+`"`, `"service":"`+registeredSlug+`"`) {
+		`"operation":"`+operation+`"`, `"deployable":"`+registeredSlug+`"`) {
 		t.Error("Identity logged no acknowledgement of the registered domain service")
 	}
 	if trace := registered.lastTraceparent(); !traceContext.MatchString(trace) {

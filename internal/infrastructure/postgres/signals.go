@@ -7,8 +7,8 @@ import (
 
 // State is what Identity's signals report of the database (design section 12).
 type State struct {
-	// LiveSessions counts the sessions that have not ended.
-	LiveSessions int64
+	// Sessions counts the sessions that have not ended.
+	Sessions int64
 	// OldestOperation is the age of the oldest operation in progress, or 0 without one.
 	OldestOperation time.Duration
 	// AcknowledgementsMissing counts, by the slug of each registered domain service that owes any, the
@@ -27,7 +27,7 @@ func (d *Database) State(ctx context.Context) (State, error) {
 		return State{}, err
 	}
 	state := State{
-		LiveSessions:            row.LiveSessions,
+		Sessions:                row.Sessions,
 		OldestOperation:         time.Duration(row.OldestOperationSeconds * float64(time.Second)),
 		AcknowledgementsMissing: make(map[string]int64, len(missing)),
 	}

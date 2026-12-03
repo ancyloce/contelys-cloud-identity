@@ -44,7 +44,7 @@ func (o observing) RoundTrip(request *http.Request) (*http.Response, error) {
 	if answer.StatusCode >= http.StatusBadRequest {
 		keep(fmt.Sprintf("the error body of %s %s, answered %d", request.Method, request.URL.Path, answer.StatusCode), string(body))
 	} else {
-		learnAnswer(request, answer, body)
+		learnAnswer(answer, body)
 	}
 	return answer, nil
 }
@@ -80,7 +80,7 @@ func learnRequest(request *http.Request, body []byte) {
 // learnAnswer learns what Identity answers to a caller who may see it: the cookies that it sets, the
 // state of a sign-in, the internal token of an admitted request, a workload token, and the principals
 // of the answers of getMe and lookUpPrincipals.
-func learnAnswer(request *http.Request, answer *http.Response, body []byte) {
+func learnAnswer(answer *http.Response, body []byte) {
 	for _, cookie := range answer.Cookies() {
 		learn("cookie", cookie.Value)
 	}
@@ -127,7 +127,6 @@ func learnToken(token string) {
 		return
 	}
 	var claims struct {
-		Type    string `json:"typ"`
 		Subject string `json:"sub"`
 	}
 	// A workload token's subject is a deployable, which is no personal data.

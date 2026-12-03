@@ -14,18 +14,16 @@ import (
 )
 
 // An instance opens at most 10 connections to its database, the provisional budget of ADR 0036: on a
-// host of any size, whatever the address of its database asks for and however many requests arrive
-// together. It uses the whole budget before a request waits for a connection, and a request that
-// waits is answered once one is free. A transaction that holds the table of registration requests
-// keeps the registration of each address waiting on its connection, so more registrations at once
-// than the budget fill the pool.
+// host of any size and however many requests arrive together. It uses the whole budget before a
+// request waits for a connection, and a request that waits is answered once one is free. A
+// transaction that holds the table of registration requests keeps the registration of each address
+// waiting on its connection, so more registrations at once than the budget fill the pool.
 func TestAnInstanceKeepsToTenDatabaseConnections(t *testing.T) {
 	const budget, together = 10, 16
 	ctx := context.Background()
 	k := startKeycloak(t)
 	database := sharedPostgres.database(t)
-	// An address that asks for a larger pool gets the budget all the same.
-	instance := startSignedInIdentity(t, k, database.url+"&pool_max_conns=50")
+	instance := startSignedInIdentity(t, k, database.url)
 
 	// River takes the connection on which it listens just after the instance reports ready. A
 	// registration whose account exists shows that River works its jobs, so the listener has its
@@ -108,6 +106,19 @@ func TestAnInstanceKeepsToTenDatabaseConnections(t *testing.T) {
 			t.Errorf("registration %d, which waited for a connection, got no answer", i+1)
 		} else if answer.StatusCode != http.StatusAccepted {
 			t.Errorf("registration %d, which waited for a connection: %s, want 202", i+1, describeAnswer(answer, bodies[i]))
+		}
+	}
+}
+
+// An address of the database that sets the pool's size is refused at start, because the budget sets
+// it (design section 08): an instance exits 1, before it connects, whether the address names the
+// parameter as it is or encoded.
+func TestAnInstanceRefusesAnAddressThatSetsThePoolSize(t *testing.T) {
+	database := sharedPostgres.database(t)
+	for _, parameter := range []string{"pool_max_conns=50", "pool%5Fmax%5Fconns=50"} {
+		code, output := runImage(t, newInputs(t, database.url+"&"+parameter), "-config", inputsDir+"/"+configFile)
+		if code != 1 || !contains(output, "the database settings were refused", "pool_max_conns") {
+			t.Errorf("an instance whose database address sets %s exited %d with %q, want 1 and the refusal", parameter, code, output)
 		}
 	}
 }

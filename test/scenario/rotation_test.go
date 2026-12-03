@@ -63,6 +63,10 @@ func TestASigningKeyRotatesInTwoRevisionsWithoutAFailedVerification(t *testing.T
 	}
 	in.revision = "2222222222222222222222222222222222222222"
 	in.writeConfig(t)
+	// An operator applies revision 2 long after revision 1. The scenario's restarts can take less than
+	// a second each, so it waits until the recipients that cached the key set before the rotation may
+	// read it again when they meet the new keys: ADR 0052 bounds how often they read it.
+	edge.awaitKeySetRefresh(t)
 	var lastInternal, lastWorkload string
 	instances = edge.rollingRestart(t, in, instances, func(running []*identity) {
 		r.verifyAll(t, running, "while revision 2 rolls out")
@@ -225,6 +229,8 @@ type balancer struct {
 	mu        sync.Mutex
 	instances []string
 	next      int
+	// lastAnswer is when the balancer last answered a recipient's read of the key set.
+	lastAnswer time.Time
 }
 
 // newBalancer starts a balancer in front of no instance yet.
@@ -233,6 +239,11 @@ func newBalancer(t *testing.T) *balancer {
 	b := &balancer{}
 	client := &http.Client{Transport: &http.Transport{TLSClientConfig: trust(identityName)}, Timeout: 10 * time.Second}
 	b.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			b.mu.Lock()
+			b.lastAnswer = time.Now()
+			b.mu.Unlock()
+		}()
 		b.mu.Lock()
 		if len(b.instances) == 0 {
 			b.mu.Unlock()
@@ -254,6 +265,22 @@ func newBalancer(t *testing.T) *balancer {
 	}))
 	t.Cleanup(b.server.Close)
 	return b
+}
+
+// keySetRefreshBound is how long after a recipient's last read of the key set a key that it does not
+// know makes it read the set again. Until then it refuses that key (ADR 0052). It is refreshInterval
+// in package tokens of the shared service library, which does not export it.
+const keySetRefreshBound = time.Second
+
+// awaitKeySetRefresh waits until the recipients that read the key set through the balancer may read
+// it again for a key that they do not know: keySetRefreshBound after the balancer last answered them.
+func (b *balancer) awaitKeySetRefresh(t *testing.T) {
+	t.Helper()
+	eventually(t, 10*time.Second, func() (bool, string) {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		return time.Since(b.lastAnswer) > keySetRefreshBound, "the recipients read the key set too recently to read it again"
+	})
 }
 
 // route makes the balancer forward to running.
