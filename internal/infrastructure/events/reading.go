@@ -3,6 +3,7 @@ package events
 import (
 	"cmp"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"slices"
@@ -26,6 +27,17 @@ import (
 type Reader struct {
 	Pool    *pgxpool.Pool
 	Brokers []string
+	// TLS, when set, is the configuration of the connections to the brokers, as the relay's.
+	TLS *tls.Config
+}
+
+// options returns the options of a client of the reader's brokers, followed by more.
+func (r Reader) options(more ...kgo.Opt) []kgo.Opt {
+	options := []kgo.Opt{kgo.SeedBrokers(r.Brokers...)}
+	if r.TLS != nil {
+		options = append(options, kgo.DialTLSConfig(r.TLS))
+	}
+	return append(options, more...)
 }
 
 // Read returns the events that the topic holds after the recorded positions, up to the end of each
@@ -41,7 +53,7 @@ func (r Reader) Read(ctx context.Context) ([]principals.Event, error) {
 	if err != nil {
 		return nil, err
 	}
-	admin, err := kgo.NewClient(kgo.SeedBrokers(r.Brokers...))
+	admin, err := kgo.NewClient(r.options()...)
 	if err != nil {
 		return nil, err
 	}
@@ -73,8 +85,7 @@ func (r Reader) Read(ctx context.Context) ([]principals.Event, error) {
 	if len(from) == 0 {
 		return nil, nil
 	}
-	consumer, err := kgo.NewClient(kgo.SeedBrokers(r.Brokers...),
-		kgo.ConsumePartitions(map[string]map[int32]kgo.Offset{Topic: from}))
+	consumer, err := kgo.NewClient(r.options(kgo.ConsumePartitions(map[string]map[int32]kgo.Offset{Topic: from}))...)
 	if err != nil {
 		return nil, err
 	}

@@ -22,6 +22,7 @@ import (
 
 	// The generated types register the messages of the principal family, which published decodes.
 	_ "github.com/ancyloce/contelys-cloud-identity/internal/infrastructure/events/gen"
+	"github.com/ancyloce/contelys-cloud-identity/test/fixture"
 )
 
 const (
@@ -36,7 +37,19 @@ const (
 	// kafkaAdvertised is where the broker reads the listeners that it advertises, which the run writes
 	// once it knows the port that Docker mapped for this process.
 	kafkaAdvertised = "/tmp/advertised-listeners"
+	// kafkaTLSPort is the broker's listener over TLS, with a certificate for the name kafka from the
+	// run's authority, as the VM profile's brokers have (design section 12), and kafkaForeignPort one
+	// whose certificate for the same name another authority issued.
+	kafkaTLSPort     = 9095
+	kafkaForeignPort = 9096
+	// kafkaKeystores is where the broker reads the key and the certificate of each listener over TLS.
+	kafkaKeystores = "/tmp/keystores"
 )
+
+// kafkaOverTLS is the section kafka of a configuration that reaches the run's broker over TLS at port.
+func kafkaOverTLS(port int) string {
+	return fmt.Sprintf("  brokers: [\"%s:%d\"]\n  tls: true\n", kafkaName, port)
+}
 
 // The run's Kafka: its container, and the address at which this process reaches its broker.
 var (
@@ -54,18 +67,24 @@ func startKafka(ctx context.Context) error {
 		network.WithNetwork([]string{kafkaName}, dockerNetwork),
 		testcontainers.WithExposedPorts("9093/tcp"),
 		testcontainers.WithEnv(map[string]string{
-			"KAFKA_NODE_ID":                                  "1",
-			"KAFKA_PROCESS_ROLES":                            "broker,controller",
-			"KAFKA_LISTENERS":                                "INTERNAL://0.0.0.0:9092,EXTERNAL://0.0.0.0:9093,CONTROLLER://0.0.0.0:9094",
-			"KAFKA_LISTENER_SECURITY_PROTOCOL_MAP":           "INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT",
-			"KAFKA_INTER_BROKER_LISTENER_NAME":               "INTERNAL",
-			"KAFKA_CONTROLLER_LISTENER_NAMES":                "CONTROLLER",
-			"KAFKA_CONTROLLER_QUORUM_VOTERS":                 "1@localhost:9094",
-			"KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR":         "1",
-			"KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR": "1",
-			"KAFKA_TRANSACTION_STATE_LOG_MIN_ISR":            "1",
-			"KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS":         "0",
-			"KAFKA_AUTO_CREATE_TOPICS_ENABLE":                "false",
+			"KAFKA_NODE_ID":                        "1",
+			"KAFKA_PROCESS_ROLES":                  "broker,controller",
+			"KAFKA_LISTENERS":                      "INTERNAL://0.0.0.0:9092,EXTERNAL://0.0.0.0:9093,CONTROLLER://0.0.0.0:9094,TLS://0.0.0.0:9095,FOREIGN://0.0.0.0:9096",
+			"KAFKA_LISTENER_SECURITY_PROTOCOL_MAP": "INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT,TLS:SSL,FOREIGN:SSL",
+			// Each listener over TLS reads its key and certificate chain from one PEM file. The image's
+			// own checks of SSL apply only to a listener named SSL, which neither is.
+			"KAFKA_LISTENER_NAME_TLS_SSL_KEYSTORE_TYPE":         "PEM",
+			"KAFKA_LISTENER_NAME_TLS_SSL_KEYSTORE_LOCATION":     kafkaKeystores + "/tls.pem",
+			"KAFKA_LISTENER_NAME_FOREIGN_SSL_KEYSTORE_TYPE":     "PEM",
+			"KAFKA_LISTENER_NAME_FOREIGN_SSL_KEYSTORE_LOCATION": kafkaKeystores + "/foreign.pem",
+			"KAFKA_INTER_BROKER_LISTENER_NAME":                  "INTERNAL",
+			"KAFKA_CONTROLLER_LISTENER_NAMES":                   "CONTROLLER",
+			"KAFKA_CONTROLLER_QUORUM_VOTERS":                    "1@localhost:9094",
+			"KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR":            "1",
+			"KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR":    "1",
+			"KAFKA_TRANSACTION_STATE_LOG_MIN_ISR":               "1",
+			"KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS":            "0",
+			"KAFKA_AUTO_CREATE_TOPICS_ENABLE":                   "false",
 		}),
 		testcontainers.WithEntrypoint("sh", "-c",
 			"while [ ! -f "+kafkaAdvertised+" ]; do sleep 0.1; done; "+
@@ -79,7 +98,11 @@ func startKafka(ctx context.Context) error {
 				if err != nil {
 					return err
 				}
-				advertised := "INTERNAL://" + kafkaName + ":9092,EXTERNAL://" + endpoint
+				if err := copyKeystores(ctx, c); err != nil {
+					return err
+				}
+				advertised := "INTERNAL://" + kafkaName + ":9092,EXTERNAL://" + endpoint +
+					fmt.Sprintf(",TLS://%s:%d,FOREIGN://%[1]s:%d", kafkaName, kafkaTLSPort, kafkaForeignPort)
 				if err := c.CopyToContainer(ctx, []byte(advertised), kafkaAdvertised, 0o644); err != nil {
 					return err
 				}
@@ -94,6 +117,25 @@ func startKafka(ctx context.Context) error {
 		return err
 	}
 	return createPrincipalTopic(ctx)
+}
+
+// copyKeystores gives the broker the keystore of each listener over TLS: one for the name kafka from the
+// run's authority, and one for the same name from an authority that no instance trusts.
+func copyKeystores(ctx context.Context, c testcontainers.Container) error {
+	foreign, err := fixture.NewAuthority()
+	if err != nil {
+		return err
+	}
+	for file, authority := range map[string]*fixture.Authority{"tls.pem": ca, "foreign.pem": foreign} {
+		certificate, key, _, err := authority.IssueCertificate(kafkaName)
+		if err != nil {
+			return err
+		}
+		if err := c.CopyToContainer(ctx, append(key, certificate...), kafkaKeystores+"/"+file, 0o644); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // createPrincipalTopic creates the topic of the principal family with three partitions and a retention

@@ -4,7 +4,9 @@ package scenario
 
 import (
 	"context"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/testcontainers/testcontainers-go"
 
@@ -17,6 +19,41 @@ func TestAnInstanceWithItsDatabaseAndKeysIsReady(t *testing.T) {
 	instance := startIdentity(t, newInputs(t, sharedPostgres.create(t)))
 
 	instance.becomesReady(t, "with its database and keys")
+}
+
+// In the VM profile an instance reaches Kafka over TLS, and verifies each broker's certificate against
+// the installation's certificate authority, for the broker's name (design section 12). An instance
+// whose broker presents a certificate of another authority cannot read its own topic, so it never
+// reports ready.
+func TestAnInstanceReachesKafkaOverTLSWithTheInstallationsAuthority(t *testing.T) {
+	trusted := newInputs(t, sharedPostgres.create(t))
+	trusted.kafka = kafkaOverTLS(kafkaTLSPort)
+	trusted.writeConfig(t)
+	instance := startIdentity(t, trusted)
+	instance.becomesReady(t, "with a broker that the installation's authority certified")
+	eventually(t, 30*time.Second, func() (bool, string) {
+		status, r := instance.readiness(t)
+		for _, check := range r.Checks {
+			if check.Name == "relay" {
+				return check.OK, "the relay cannot publish over TLS: " + describe(status, r)
+			}
+		}
+		return false, "no check of the relay: " + describe(status, r)
+	})
+
+	// An instance that has just started is not ready before its first reading either, so the foreign
+	// half waits for the reading that the broker's certificate refused.
+	foreign := newInputs(t, sharedPostgres.create(t))
+	foreign.kafka = kafkaOverTLS(kafkaForeignPort)
+	foreign.writeConfig(t)
+	refused := startIdentity(t, foreign)
+	eventually(t, 60*time.Second, func() (bool, string) {
+		logged := output(refused.container)
+		return strings.Contains(logged, "Identity's own topic could not be read") &&
+				strings.Contains(logged, "certificate signed by unknown authority"),
+			"no reading refused for the broker's certificate: " + lastLines(refused.container, 5)
+	})
+	refused.becomesNotReady(t, "with a broker that another authority certified", "own-topic")
 }
 
 // Without its database an instance still starts and reports not ready, because it cannot decide

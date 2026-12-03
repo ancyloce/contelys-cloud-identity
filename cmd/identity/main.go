@@ -109,6 +109,11 @@ type settings struct {
 		// Brokers are the addresses of Kafka's brokers, to which the relay publishes Identity's
 		// events (design section 08).
 		Brokers []string `yaml:"brokers"`
+		// TLS connects to every broker over TLS and verifies its certificate against the
+		// installation's certificate authority, for the name in the broker's address, as the VM
+		// profile requires (design section 12). Without it Identity connects in plain text, as the
+		// single-VM evaluation profile does.
+		TLS bool `yaml:"tls"`
 	} `yaml:"kafka"`
 	Edge struct {
 		// InternalURL is the address of Edge's internal listener, such as https://edge:9444, through
@@ -440,7 +445,13 @@ func serve(ctx context.Context, args []string, out io.Writer) int {
 		logger.Error("the jobs could not be set up", "error", err)
 		return 1
 	}
-	relay, err := outbox.NewRelay(database.Pool(), outbox.RelayOptions{Source: slug, Brokers: values.Kafka.Brokers, Every: relayEvery})
+	// In the VM profile the relay and the reading of the own topic reach Kafka over TLS, each broker
+	// verified for the name in its address (design section 12).
+	var kafkaTLS *tls.Config
+	if values.Kafka.TLS {
+		kafkaTLS = &tls.Config{RootCAs: authority, MinVersion: tls.VersionTLS12}
+	}
+	relay, err := outbox.NewRelay(database.Pool(), outbox.RelayOptions{Source: slug, Brokers: values.Kafka.Brokers, Every: relayEvery, TLS: kafkaTLS})
 	if err != nil {
 		logger.Error("the relay could not be set up", "error", err)
 		return 1
@@ -470,7 +481,7 @@ func serve(ctx context.Context, args []string, out io.Writer) int {
 	// The reading of Identity's own topic comes before River's jobs and the relay start: a job that
 	// raised a principal's revision first would make the reading skip that principal's events, and a
 	// relay that published first would move the positions past events not read yet (Identity ADR 0008).
-	reader := events.Reader{Pool: database.Pool(), Brokers: values.Kafka.Brokers}
+	reader := events.Reader{Pool: database.Pool(), Brokers: values.Kafka.Brokers, TLS: kafkaTLS}
 	var topicRead atomic.Bool
 	started := make(chan struct{})
 	go func() {
