@@ -106,19 +106,15 @@ type Request struct {
 	Reason, Operator string
 }
 
-// Service is the use case of the operations on a whole principal.
+// Service is the use case that records the operations on a whole principal: the operation that an
+// operator command asks for, and at start those of what the reading of Identity's own topic changed.
+// Steps carries them out.
 type Service struct {
 	Store Store
 	// Registered are the slugs of the registered domain services, those whose access files set
 	// protected_writes, each of which must acknowledge every disable and erasure (ADR 0050).
 	Registered []string
-	// Accounts is Keycloak's Admin API, Minimums the registered domain services, and Issuer the
-	// realm's issuer, whose subjects are the accounts of the principals' links. An operator command
-	// only records, and needs none of them.
-	Accounts Accounts
-	Minimums Minimums
-	Issuer   string
-	Now      func() time.Time
+	Now        func() time.Time
 }
 
 // Start records the operation that r asks for in one transaction, and returns its identifier. A

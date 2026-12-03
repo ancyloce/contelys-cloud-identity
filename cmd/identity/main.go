@@ -462,8 +462,10 @@ func serve(ctx context.Context, args []string, out io.Writer) int {
 		Attempts: database.Attempts(), Keycloak: authorizationServer, Admin: admin, Store: database.SignIn(jobsClient), Now: time.Now,
 	}
 	registering := registration.Service{Store: database.Registration(jobsClient), Accounts: admin, Now: time.Now}
-	revoking := revocation.Service{
-		Store: database.Revocation(jobsClient), Registered: installed.registered, Accounts: admin,
+	revocationStore := database.Revocation(jobsClient)
+	revoking := revocation.Service{Store: revocationStore, Registered: installed.registered, Now: time.Now}
+	steps := revocation.Steps{
+		Store: revocationStore, Accounts: admin,
 		Minimums: authorityminimums.Client{
 			Edge: values.Edge.InternalURL,
 			// Each call carries its trace to the registered domain service (ADR 0026).
@@ -479,7 +481,7 @@ func serve(ctx context.Context, args []string, out io.Writer) int {
 		},
 		Issuer: authorizationServer.Issuer(), Now: time.Now,
 	}
-	jobs.Register(workers, jobs.UseCases{SignIn: signIn, Registration: registering, Revocation: revoking}, logger, ownSignals.repeatedCommands)
+	jobs.Register(workers, jobs.UseCases{SignIn: signIn, Registration: registering, Revocation: steps}, logger, ownSignals.repeatedCommands)
 	// The reading of Identity's own topic comes before River's jobs and the relay start: a job that
 	// raised a principal's revision first would make the reading skip that principal's events, and a
 	// relay that published first would move the positions past events not read yet (Identity ADR 0008).

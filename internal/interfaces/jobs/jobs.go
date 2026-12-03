@@ -21,7 +21,7 @@ import (
 type UseCases struct {
 	SignIn       signin.Service
 	Registration registration.Service
-	Revocation   revocation.Service
+	Revocation   revocation.Steps
 }
 
 // KindKey is the key of a job's kind in Identity's log lines and the label of it in Identity's
@@ -156,7 +156,7 @@ func stepRetry(attempt int) time.Time {
 
 type keycloakCommands struct {
 	river.WorkerDefaults[revocation.KeycloakCommands]
-	revocation revocation.Service
+	revocation revocation.Steps
 	logger     *slog.Logger
 	repeated   Repeated
 }
@@ -180,7 +180,7 @@ func (w *keycloakCommands) Work(ctx context.Context, job *river.Job[revocation.K
 
 type installMinimum struct {
 	river.WorkerDefaults[revocation.Installation]
-	revocation revocation.Service
+	revocation revocation.Steps
 	logger     *slog.Logger
 }
 
@@ -208,7 +208,7 @@ func (w *installMinimum) Work(ctx context.Context, job *river.Job[revocation.Ins
 
 type operationWatch struct {
 	river.WorkerDefaults[revocation.Watch]
-	revocation revocation.Service
+	revocation revocation.Steps
 	logger     *slog.Logger
 }
 
@@ -231,7 +231,7 @@ func (w *operationWatch) Work(ctx context.Context, _ *river.Job[revocation.Watch
 
 type keycloakComparison struct {
 	river.WorkerDefaults[revocation.Comparison]
-	revocation revocation.Service
+	revocation revocation.Steps
 	logger     *slog.Logger
 	repeated   Repeated
 }

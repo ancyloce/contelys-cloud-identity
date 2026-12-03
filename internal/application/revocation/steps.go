@@ -36,6 +36,19 @@ type Minimums interface {
 	Install(ctx context.Context, service, principal string, minimum int64) error
 }
 
+// Steps is the use case of the jobs that carry out the steps of the operations that Service records:
+// the Keycloak steps, the minimums, the watch over the operations in progress and the comparison with
+// Keycloak.
+type Steps struct {
+	Store Store
+	// Accounts is Keycloak's Admin API, Minimums the registered domain services, and Issuer the
+	// realm's issuer, whose subjects are the accounts of the principals' links.
+	Accounts Accounts
+	Minimums Minimums
+	Issuer   string
+	Now      func() time.Time
+}
+
 // Progress is an operation in progress with its pending steps.
 type Progress struct {
 	Operation operations.Operation
@@ -82,7 +95,7 @@ var errNoAccount = errors.New("the account of an active principal is gone from K
 // registered domain service has acknowledged; until then the step stays pending, and the
 // acknowledgement that completes the minimums runs the job again. A principal whose link to a subject
 // is lost has no account to change. It reports whether the operation succeeded with this step.
-func (s Service) Commands(ctx context.Context, job KeycloakCommands) (bool, error) {
+func (s Steps) Commands(ctx context.Context, job KeycloakCommands) (bool, error) {
 	progress, inProgress, found, err := s.Store.Operation(ctx, job.Operation)
 	if err != nil || !found || !inProgress {
 		return false, err
@@ -115,7 +128,7 @@ func (s Service) Commands(ctx context.Context, job KeycloakCommands) (bool, erro
 }
 
 // converge brings the account at Keycloak to want and reads it back, and returns nil once it matches.
-func (s Service) converge(ctx context.Context, account string, want principals.AccountState) error {
+func (s Steps) converge(ctx context.Context, account string, want principals.AccountState) error {
 	current, exists, err := s.Accounts.Account(ctx, account)
 	if err != nil {
 		return err
@@ -153,7 +166,7 @@ func (s Service) converge(ctx context.Context, account string, want principals.A
 }
 
 // confirm reads the account back and returns nil when it is as want.
-func (s Service) confirm(ctx context.Context, account string, want principals.AccountState) error {
+func (s Steps) confirm(ctx context.Context, account string, want principals.AccountState) error {
 	current, exists, err := s.Accounts.Account(ctx, account)
 	if err != nil {
 		return err
@@ -192,7 +205,7 @@ func (s Service) confirm(ctx context.Context, account string, want principals.Ac
 // the principal's current authority version there and records the acknowledgement. The authority
 // version only rises and a minimum is never lowered, so a later operation on the principal can only
 // raise what is installed (ADR 0068). It reports whether the operation succeeded with this step.
-func (s Service) Install(ctx context.Context, job Installation) (bool, error) {
+func (s Steps) Install(ctx context.Context, job Installation) (bool, error) {
 	progress, inProgress, found, err := s.Store.Operation(ctx, job.Operation)
 	if err != nil || !found || !inProgress {
 		return false, err
@@ -214,7 +227,7 @@ func (s Service) Install(ctx context.Context, job Installation) (bool, error) {
 // erasure removes the principal's name and address, sets it to erased and writes PrincipalErased
 // (design section 07). The operation's lock makes the steps that finish together complete it once. It
 // reports whether the operation succeeded.
-func (s Service) finish(ctx context.Context, id string, step operations.Step, acknowledged int64,
+func (s Steps) finish(ctx context.Context, id string, step operations.Step, acknowledged int64,
 	holds func(Tx, operations.Operation, []operations.Step) error) (bool, error) {
 	succeeded := false
 	err := s.Store.Atomically(ctx, func(tx Tx) error {
@@ -269,7 +282,7 @@ func (s Service) finish(ctx context.Context, id string, step operations.Step, ac
 // waits or runs already, so that a step is repeated until it is done whatever became of its job. It
 // returns the operations that are in progress beyond OverdueAfter, with their pending steps, which the
 // job signals.
-func (s Service) Watch(ctx context.Context) ([]Overdue, error) {
+func (s Steps) Watch(ctx context.Context) ([]Overdue, error) {
 	inProgress, err := s.Store.InProgress(ctx)
 	if err != nil {
 		return nil, err
@@ -293,7 +306,7 @@ func (s Service) Watch(ctx context.Context) ([]Overdue, error) {
 // Compare compares every account at Keycloak with the principal linked to it, and brings each account
 // that differs to what Identity's state of the principal requires. It changes Keycloak and never
 // Identity (Identity ADR 0003). It returns how many accounts it changed.
-func (s Service) Compare(ctx context.Context) (int, error) {
+func (s Steps) Compare(ctx context.Context) (int, error) {
 	changed := 0
 	err := s.Accounts.Accounts(ctx, func(page []Account) error {
 		ids := make([]string, 0, len(page))
