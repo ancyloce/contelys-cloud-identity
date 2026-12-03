@@ -106,6 +106,7 @@ func TestADisabledPrincipalCannotSignInAgainWhateverKeycloakSays(t *testing.T) {
 	browser := instance.signIn(t, k)
 	operation := instance.operate(t, "disable", browser.principal)
 	eventually(t, time.Minute, func() (bool, string) { return succeeded(instance, operation), "the disable has not succeeded" })
+	instance.compared(t)
 	k.setEnabled(t, k.accountID(t, browser.address), true)
 
 	started := instance.startSignIn(t, "/")
@@ -545,6 +546,7 @@ func TestThePeriodicComparisonChangesKeycloakAndNeverIdentity(t *testing.T) {
 	disabled, active := instance.signIn(t, k), instance.signIn(t, k)
 	operation := instance.operate(t, "disable", disabled.principal)
 	eventually(t, time.Minute, func() (bool, string) { return succeeded(instance, operation), "the disable has not succeeded" })
+	instance.compared(t)
 	disabledAccount, activeAccount := k.accountID(t, disabled.address), k.accountID(t, active.address)
 	k.setEnabled(t, disabledAccount, true)
 	k.setEnabled(t, activeAccount, false)
@@ -566,6 +568,21 @@ func TestThePeriodicComparisonChangesKeycloakAndNeverIdentity(t *testing.T) {
 	if state := instance.stateOf(t, active.principal); state != "active" {
 		t.Errorf("the comparison left the active principal %s, want active", state)
 	}
+}
+
+// compared waits until the instance has worked the comparison with Keycloak that it runs when it
+// becomes River's leader, after which the next one is an hour away. A scenario that changes an account
+// behind Identity's back waits for it first, or that comparison may change the account back before the
+// scenario has used it. A run that failed carries error_type, and River works the job again.
+func (i *identity) compared(t *testing.T) {
+	t.Helper()
+	const runs, kind = "messaging_process_duration_seconds_count", `messaging_river_job_kind="keycloak_comparison"`
+	eventually(t, time.Minute, func() (bool, string) {
+		text := i.scrape(t)
+		all, _ := series(text, runs, kind)
+		failed, _ := series(text, runs, kind, "error_type=")
+		return all > failed, fmt.Sprintf("the instance worked the comparison with Keycloak %v times and failed %v times, want a run that succeeded", all, failed)
+	})
 }
 
 // setEnabled enables or disables the realm's account id through the Admin API, behind Identity's back.
