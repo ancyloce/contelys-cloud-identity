@@ -263,7 +263,7 @@ func (s *scenarioDatabase) snapshot(t *testing.T) *scenarioDatabase {
 	if err := s.server.exec(context.Background(), "CREATE DATABASE "+name+" TEMPLATE "+s.name+" OWNER identity"); err != nil {
 		t.Fatal(err)
 	}
-	return &scenarioDatabase{server: s.server, name: name, url: fmt.Sprintf("postgres://identity@%s:5432/%s?sslmode=disable", s.server.alias, name)}
+	return &scenarioDatabase{server: s.server, name: name, url: databaseURL(s.server.alias, name)}
 }
 
 // restart starts the stopped instance again and waits until it is ready.

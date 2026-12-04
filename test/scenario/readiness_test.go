@@ -61,7 +61,7 @@ func TestAnInstanceReachesKafkaOverTLSWithTheInstallationsAuthority(t *testing.T
 // not ready again while the database cannot be read (design section 12).
 func TestAnInstanceWithoutItsDatabaseIsNotReady(t *testing.T) {
 	const alias = "postgres-of-its-own"
-	instance := startIdentity(t, newInputs(t, "postgres://identity@"+alias+":5432/identity_late?sslmode=disable"))
+	instance := startIdentity(t, newInputs(t, databaseURL(alias, "identity_late")))
 
 	// Without its database it cannot read its own topic either, which it does after its migrations.
 	instance.becomesNotReady(t, "before the database exists", "database", "own-topic")

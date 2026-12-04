@@ -126,6 +126,20 @@ func TestAnInstanceRefusesAnAddressThatSetsThePoolSize(t *testing.T) {
 	}
 }
 
+// A database address whose connections do not all verify the server's certificate and name is refused
+// at start, whether it sets another sslmode or none, which pgconn takes as prefer (ADR 0039): an
+// instance exits 1, before it connects.
+func TestAnInstanceRefusesADatabaseAddressThatDoesNotVerifyTheServer(t *testing.T) {
+	database := sharedPostgres.database(t)
+	address := fmt.Sprintf("postgres://identity@%s:5432/%s", sharedPostgres.alias, database.name)
+	for _, mode := range []string{"?sslmode=disable", "?sslmode=require", "?sslmode=verify-ca", ""} {
+		code, output := runImage(t, newInputs(t, address+mode), "-config", inputsDir+"/"+configFile)
+		if code != 1 || !contains(output, "the database settings were refused", "sslmode=verify-full") {
+			t.Errorf("an instance whose database address ends with %q exited %d with %q, want 1 and the refusal", mode, code, output)
+		}
+	}
+}
+
 // An internal address that is not https is refused at start, because the clients' secrets, the Admin
 // API's token and the workload tokens travel over it (ADR 0039): an instance exits 1 before it
 // connects.
