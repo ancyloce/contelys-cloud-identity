@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // NewSecret returns a random 256-bit value, as a cookie carries it.
@@ -108,8 +109,13 @@ func safe(method string) bool {
 // AttemptLifetime is how long a sign-in attempt can be completed.
 const AttemptLifetime = 10 * time.Minute
 
-// ErrInvalidReturnPath is a return path that is not a path of the application origin.
+// ErrInvalidReturnPath is a return path that is not a path of the application origin, or that is
+// longer than MaxReturnPath.
 var ErrInvalidReturnPath = errors.New("the return path is not a path of the application origin")
+
+// MaxReturnPath is the most characters that a return path holds, the maxLength of returnTo in
+// Identity's contract. An attempt keeps its path in the database until it expires.
+const MaxReturnPath = 2048
 
 // Attempt is one sign-in that a browser started: the state that Keycloak hands back, the PKCE
 // verifier, the nonce that the ID token must carry, and the path to return to. It is used once.
@@ -123,7 +129,7 @@ func NewAttempt(returnPath string, now time.Time) (Attempt, error) {
 	if returnPath == "" {
 		returnPath = "/"
 	}
-	if !ownPath(returnPath) {
+	if utf8.RuneCountInString(returnPath) > MaxReturnPath || !ownPath(returnPath) {
 		return Attempt{}, ErrInvalidReturnPath
 	}
 	return Attempt{
