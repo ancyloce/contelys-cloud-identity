@@ -53,10 +53,26 @@ type Database struct {
 	migrated atomic.Bool
 }
 
+// verified reports whether every attempt of parameters to connect verifies the server's certificate
+// and name. pgconn gives each other sslmode, the default prefer among them, an attempt without TLS or
+// with TLS that skips the verification.
+func verified(parameters *pgconn.Config) bool {
+	if parameters.TLSConfig == nil || parameters.TLSConfig.InsecureSkipVerify {
+		return false
+	}
+	for _, fallback := range parameters.Fallbacks {
+		if fallback.TLSConfig == nil || fallback.TLSConfig.InsecureSkipVerify {
+			return false
+		}
+	}
+	return true
+}
+
 // Open prepares the pool for the database at url, without connecting yet. The password is never part
 // of url: each new connection reads it from passwordFile (ADR 0020), so that an instance whose
 // database or password is missing still starts and reports that it is not ready. The pool's size is
-// the instance's budget, so a url that sets it is refused.
+// the instance's budget, so a url that sets it is refused, and so is a url whose connections do not
+// all verify the server's certificate and name, which only sslmode=verify-full does (ADR 0039).
 func Open(url, passwordFile string) (*Database, error) {
 	// pgxpool takes the pool's size out of the parameters that pgconn parses, from any form of the
 	// address, encoded or not, and from a service file alike, so they are read first as pgconn gives
@@ -67,6 +83,9 @@ func Open(url, passwordFile string) (*Database, error) {
 	}
 	if parameters.Password != "" {
 		return nil, errors.New("the database url holds a password: it comes from password_file")
+	}
+	if !verified(parameters) {
+		return nil, errors.New("the database url does not set sslmode=verify-full: every connection verifies the server's certificate and name (ADR 0039)")
 	}
 	if _, set := parameters.RuntimeParams[poolSizeParameter]; set {
 		return nil, fmt.Errorf("the database url sets %s: an instance opens %d connections at most (ADR 0036)", poolSizeParameter, budget)
