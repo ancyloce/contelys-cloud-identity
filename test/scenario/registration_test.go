@@ -143,7 +143,7 @@ func TestARegistrationSendsNothingForAnAccountInUseOrBeyondTheLimit(t *testing.T
 // one account exists, and the person gets their link (design section 03, Identity ADR 0003).
 func TestALostAnswerToACreationGivesOneAccount(t *testing.T) {
 	k := startKeycloak(t)
-	proxy := startLossyProxy(t, "")
+	proxy := startLossyProxy(t, "", false)
 	in := newInputs(t, sharedPostgres.create(t))
 	in.write(t, keycloakSecret, []byte(k.identitySecret))
 	in.write(t, keycloakAdminSecret, []byte(k.adminSecret))
@@ -295,8 +295,9 @@ const lossyName = "keycloak-lossy"
 
 // startLossyProxy starts the proxy of test/scenario/lossy/ in front of the run's Keycloak, with a
 // certificate for its name from the run's certificate authority. echo is what the proxy adds to the
-// Location with which it answers the creation of an echoed- address.
-func startLossyProxy(t *testing.T, echo string) testcontainers.Container {
+// Location with which it answers the creation of an echoed- address. With refuseKeys, it refuses every
+// request for the realm's keys.
+func startLossyProxy(t *testing.T, echo string, refuseKeys bool) testcontainers.Container {
 	t.Helper()
 	dir := t.TempDir()
 	certificate, key, _ := ca.Issue(t, lossyName)
@@ -305,12 +306,16 @@ func startLossyProxy(t *testing.T, echo string) testcontainers.Container {
 			t.Fatal(err)
 		}
 	}
+	env := map[string]string{"TARGET": "https://" + keycloakName + ":8443", "ECHO": echo}
+	if refuseKeys {
+		env["REFUSE_KEYS"] = "true"
+	}
 	c, err := testcontainers.GenericContainer(context.Background(), testcontainers.GenericContainerRequest{
 		ContainerRequest: testcontainers.ContainerRequest{
 			FromDockerfile: testcontainers.FromDockerfile{Context: "lossy", Repo: "contelys/identity-scenario-lossy", Tag: "scenario", KeepImage: true},
 			Networks:       []string{dockerNetwork.Name},
 			NetworkAliases: map[string][]string{dockerNetwork.Name: {lossyName}},
-			Env:            map[string]string{"TARGET": "https://" + keycloakName + ":8443", "ECHO": echo},
+			Env:            env,
 			HostConfigModifier: func(hc *container.HostConfig) {
 				hc.Binds = append(hc.Binds, dir+":/certs:ro")
 			},

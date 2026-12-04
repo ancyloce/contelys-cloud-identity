@@ -6,8 +6,9 @@
 // account. The answer to a lost- address never reaches Identity, whose connection is closed instead,
 // as when the network drops the answer. The answer to an echoed- address is 201 with a Location that
 // names no account and holds the address and the text of ECHO, as a broken proxy might answer, for the
-// scenario of redaction (design section 12). It serves TLS for the name in its certificate and trusts
-// the run's certificate authority for Keycloak's.
+// scenario of redaction (design section 12). When REFUSE_KEYS is set, it answers every request for the
+// realm's keys 503 and logs it, as a Keycloak that fails to give them would. It serves TLS for the
+// name in its certificate and trusts the run's certificate authority for Keycloak's.
 package main
 
 import (
@@ -48,7 +49,13 @@ func main() {
 	}
 	var mu sync.Mutex
 	seen := map[string]bool{}
+	refuseKeys := os.Getenv("REFUSE_KEYS") != ""
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if refuseKeys && strings.HasSuffix(r.URL.Path, "/protocol/openid-connect/certs") {
+			log.Print("refused the realm's keys")
+			http.Error(w, "the realm's keys are unavailable", http.StatusServiceUnavailable)
+			return
+		}
 		if r.Method != http.MethodPost || !strings.HasSuffix(r.URL.Path, "/users") {
 			proxy.ServeHTTP(w, r)
 			return

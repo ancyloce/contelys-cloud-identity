@@ -214,11 +214,13 @@ func TestTwoCallbacksForTheSameSubjectGiveOnePrincipal(t *testing.T) {
 }
 
 // A sign-in returns only to a path of the application origin, so that no link can send a person who
-// signs in to another site (design section 04).
+// signs in to another site, and of at most the contract's 2048 characters, because the attempt keeps
+// it until it expires (design section 04).
 func TestASignInReturnsOnlyToAPathOfTheApplication(t *testing.T) {
 	instance := startIdentity(t, newInputs(t, sharedPostgres.create(t)))
 	instance.becomesReady(t, "before the sign-ins")
-	for _, path := range []string{"https://elsewhere.example.test/", "//elsewhere.example.test/", "/\\elsewhere.example.test", "relative"} {
+	for _, path := range []string{"https://elsewhere.example.test/", "//elsewhere.example.test/", "/\\elsewhere.example.test", "relative",
+		"/" + strings.Repeat("a", 2048)} {
 		answer, body := instance.do(t, http.MethodGet, "/api/identity/v1/session/sign-in?returnTo="+url.QueryEscape(path), nil, nil)
 		if answer.StatusCode != http.StatusBadRequest || problemCode(body) != "invalid_return_path" || findCookie(answer, signInCookie) != nil {
 			t.Errorf("a sign-in that returns to %q answered %d %s, want 400 invalid_return_path and no attempt", path, answer.StatusCode, body)

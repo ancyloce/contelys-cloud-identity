@@ -207,12 +207,19 @@ func (k *Keycloak) VerifyLogout(ctx context.Context, token string) (string, erro
 type keySet struct {
 	url    string
 	client *http.Client
-	mu     sync.Mutex
-	keys   jose.JSONWebKeySet
-	// fetched is when the keys were last fetched. A token that names a key that the set does not
-	// hold fetches them at most once in refetchInterval, so that tokens of unknown keys, which any
-	// caller of the back-channel logout can send, do not make Identity call Keycloak for each.
-	fetched time.Time
+
+	// mu guards the keys, the fetch in flight and the outcome of the last one.
+	mu   sync.Mutex
+	keys jose.JSONWebKeySet
+	// fetching is closed when the fetch in flight ends, and is nil while none runs.
+	fetching chan struct{}
+	// ended is when the last fetch ended, and failed its error, nil when it succeeded. A token that
+	// names a key that the set does not hold fetches them at most once in refetchInterval after the
+	// last fetch ended, whether it failed or not, so that tokens of unknown keys, which any caller of
+	// the back-channel logout can send, do not make Identity call Keycloak for each, even while
+	// Keycloak fails.
+	ended  time.Time
+	failed error
 }
 
 // refetchInterval is the shortest time between two fetches of the realm's keys.
@@ -234,26 +241,65 @@ func (s *keySet) VerifySignature(ctx context.Context, raw string) ([]byte, error
 	return signed.Verify(key)
 }
 
-// key returns the key that kid names, and fetches the keys again when it does not hold that one.
+// key returns the key that kid names, and fetches the keys again when it does not hold that one. One
+// fetch at a time runs, detached from the caller that started it and bounded by the client's
+// transport, and each caller waits for it no longer than its own context allows. A caller that finds
+// no key because the last fetch failed records that failure in its context.
 func (s *keySet) key(ctx context.Context, kid string) (*jose.JSONWebKey, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if found := s.keys.Key(kid); len(found) > 0 {
+		s.mu.Unlock()
 		return &found[0], nil
 	}
-	if time.Since(s.fetched) < refetchInterval {
-		return nil, fmt.Errorf("the realm has no key %q", kid)
+	fetching := s.fetching
+	if fetching == nil {
+		if time.Since(s.ended) < refetchInterval {
+			failed := s.failed
+			s.mu.Unlock()
+			return nil, noKey(ctx, kid, failed)
+		}
+		fetching = make(chan struct{})
+		s.fetching = fetching
+		go s.refresh(context.WithoutCancel(ctx), fetching)
 	}
-	keys, err := s.fetch(ctx)
-	if err != nil {
+	s.mu.Unlock()
+
+	select {
+	case <-fetching:
+	case <-ctx.Done():
+		err := fmt.Errorf("the realm's keys: %w", ctx.Err())
 		recordKeyFailure(ctx, err)
 		return nil, err
 	}
-	s.keys, s.fetched = keys, time.Now()
-	if found := s.keys.Key(kid); len(found) > 0 {
+	s.mu.Lock()
+	found, failed := s.keys.Key(kid), s.failed
+	s.mu.Unlock()
+	if len(found) > 0 {
 		return &found[0], nil
 	}
-	return nil, fmt.Errorf("the realm has no key %q", kid)
+	return nil, noKey(ctx, kid, failed)
+}
+
+// refresh fetches the keys, records the outcome and closes done.
+func (s *keySet) refresh(ctx context.Context, done chan struct{}) {
+	keys, err := s.fetch(ctx)
+	s.mu.Lock()
+	if err == nil {
+		s.keys = keys
+	}
+	s.ended, s.failed, s.fetching = time.Now(), err, nil
+	s.mu.Unlock()
+	close(done)
+}
+
+// noKey is the error of a token whose key kid the set does not hold. When the last fetch failed, it
+// is that failure, which it records in ctx.
+func noKey(ctx context.Context, kid string, failed error) error {
+	if failed != nil {
+		recordKeyFailure(ctx, failed)
+		return failed
+	}
+	return fmt.Errorf("the realm has no key %q", kid)
 }
 
 func (s *keySet) fetch(ctx context.Context) (jose.JSONWebKeySet, error) {

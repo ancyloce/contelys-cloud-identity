@@ -4,8 +4,11 @@ package scenario
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
+	"io"
 	"net/http"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -120,6 +123,70 @@ func TestAnInstanceRefusesAnAddressThatSetsThePoolSize(t *testing.T) {
 		if code != 1 || !contains(output, "the database settings were refused", "pool_max_conns") {
 			t.Errorf("an instance whose database address sets %s exited %d with %q, want 1 and the refusal", parameter, code, output)
 		}
+	}
+}
+
+// An internal address that is not https is refused at start, because the clients' secrets, the Admin
+// API's token and the workload tokens travel over it (ADR 0039): an instance exits 1 before it
+// connects.
+func TestAnInstanceRefusesAnInternalAddressWithoutTLS(t *testing.T) {
+	database := sharedPostgres.database(t)
+	for _, setting := range []struct {
+		name   string
+		change func(t *testing.T, in *inputs)
+	}{
+		{"keycloak.internal_url", func(t *testing.T, in *inputs) {
+			in.keycloak = "http://" + keycloakName + ":8080"
+			in.writeConfig(t)
+		}},
+		{"edge.internal_url", func(t *testing.T, in *inputs) {
+			config := string(in.read(t, configFile))
+			changed := strings.Replace(config, "edge:\n  internal_url: https://", "edge:\n  internal_url: http://", 1)
+			if changed == config {
+				t.Fatal("the configuration names no https address of Edge")
+			}
+			in.write(t, configFile, []byte(changed))
+		}},
+	} {
+		in := newInputs(t, database.url)
+		setting.change(t, in)
+		code, output := runImage(t, in, "-config", inputsDir+"/"+configFile)
+		if code != 1 || !contains(output, "the configuration was refused", setting.name+" is an https address") {
+			t.Errorf("an instance whose %s is not https exited %d with %q, want 1 and the refusal", setting.name, code, output)
+		}
+	}
+}
+
+// The listener bounds what a caller holds (design section 12): headers beyond the 64 KiB that Edge
+// accepts are refused, and a request whose body does not arrive is cut once its time is out, so that
+// no caller holds a connection and a handler for as long as it likes.
+func TestTheListenerBoundsTheHeadersAndTheTimeOfARequest(t *testing.T) {
+	instance := startIdentity(t, newInputs(t, sharedPostgres.create(t)))
+	instance.becomesReady(t, "before the requests")
+
+	padded := http.Header{"X-Padding": {strings.Repeat("a", 80<<10)}}
+	if answer, body := instance.send(t, http.MethodGet, "/livez", padded, nil); answer.StatusCode != http.StatusRequestHeaderFieldsTooLarge {
+		t.Errorf("a request with 80 KiB of headers answered %s, want 431", describeAnswer(answer, body))
+	}
+
+	// A registration whose body is announced and never sent: its handler waits for the body.
+	host := strings.TrimPrefix(instance.url(t, ""), "https://")
+	connection, err := tls.Dial("tcp", host, trust(identityName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer connection.Close()
+	started := time.Now()
+	if _, err := fmt.Fprintf(connection, "POST /api/identity/v1/registrations HTTP/1.1\r\nHost: %s\r\nOrigin: %s\r\n"+
+		"Content-Type: application/json\r\nContent-Length: 100\r\n\r\n", identityName, applicationOrigin); err != nil {
+		t.Fatal(err)
+	}
+	if err := connection.SetReadDeadline(time.Now().Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.ReadAll(connection)
+	if waited := time.Since(started); waited > 20*time.Second {
+		t.Errorf("a request whose body never came held its connection for %s, want it cut after about 10 s", waited.Round(time.Second))
 	}
 }
 

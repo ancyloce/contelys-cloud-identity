@@ -286,8 +286,9 @@ func (k *fakeKeycloak) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // A log line redacts what an error from outside carries (design section 12, risk R12 of the plan).
 // Something between Identity and Keycloak answers the creation of an account with a Location that
 // names no account and holds the address, a token, a cookie, an address in another script, an address
-// that a URL encoded twice, and a path with a query. The job's error quotes that Location, and neither
-// River's line about the failed job nor Identity's own holds any of them.
+// that a URL encoded twice, an address whose local part holds ' / and =, and a path with a query. The
+// job's error quotes that Location, and neither River's line about the failed job nor Identity's own
+// holds any of them.
 func TestALogLineRedactsWhatAnErrorFromOutsideCarries(t *testing.T) {
 	k := startKeycloak(t)
 	// A token of the scenario's own, in the compact form of a JSON Web Signature. It is put together
@@ -297,12 +298,14 @@ func TestALogLineRedactsWhatAnErrorFromOutsideCarries(t *testing.T) {
 	cookie := rand.Text() + rand.Text()
 	international := "jörg-" + strings.ToLower(rand.Text()) + "@exämple.test"
 	twice := "twice-" + strings.ToLower(rand.Text())
+	special := strings.ToLower(rand.Text())
 	state := rand.Text()
 	learn("token", token, state)
 	learn("cookie", cookie)
-	learn("address", international, twice)
+	learn("address", international, twice, special)
 	startLossyProxy(t, "Bearer "+token+" "+sessionCookie+"="+cookie+" "+international+" "+twice+"%2540example.test"+
-		" /api/identity/v1/session/callback?state="+state+"&code="+rand.Text())
+		" o'"+special+"/x=y@example.test"+
+		" /api/identity/v1/session/callback?state="+state+"&code="+rand.Text(), false)
 	in := newInputs(t, sharedPostgres.create(t))
 	in.write(t, keycloakSecret, []byte(k.identitySecret))
 	in.write(t, keycloakAdminSecret, []byte(k.adminSecret))
@@ -329,7 +332,8 @@ func TestALogLineRedactsWhatAnErrorFromOutsideCarries(t *testing.T) {
 		}
 		lines++
 		for kind, value := range map[string]string{"the address": address, "the token": token, "the cookie": cookie,
-			"the address in another script": international, "the address encoded twice": twice, "the state of the query": state} {
+			"the address in another script": international, "the address encoded twice": twice,
+			"the local part that holds ' / and =": special, "the state of the query": state} {
 			if strings.Contains(line, value) {
 				t.Errorf("the line holds %s: %s", kind, line)
 			}

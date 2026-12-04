@@ -31,8 +31,9 @@ var (
 	// queryOfURL is the query and the fragment of a URL, or of a path alone, which carry what a caller
 	// sent: an address, a code, a state.
 	queryOfURL = regexp.MustCompile(`((?:[A-Za-z][A-Za-z0-9+.-]*://|/)[^\s"'?#]*)[?#][^\s"']*`)
-	// address is an address in any script, as it is or as a URL carries it, encoded once or more.
-	address = regexp.MustCompile(`[\p{L}\p{N}._%+\-]+(?:@|%(?:25)*40)[\p{L}\p{N}\-]+(?:\.[\p{L}\p{N}\-]+)+`)
+	// address is an address in any script, as it is or as a URL carries it, encoded once or more. Its
+	// local part holds every character that RFC 5322 allows there unquoted, so that none of it remains.
+	address = regexp.MustCompile(`[\p{L}\p{N}.!#$%&'*+/=?^_\x60{|}~\-]+(?:@|%(?:25)*40)[\p{L}\p{N}\-]+(?:\.[\p{L}\p{N}\-]+)+`)
 	// signedToken is a token in the compact form of a JSON Web Signature: an internal token, a workload
 	// token, or a token of Keycloak.
 	signedToken = regexp.MustCompile(`eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*`)

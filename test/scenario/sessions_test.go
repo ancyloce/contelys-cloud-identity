@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"fmt"
 	"net/http"
 	"net/url"
 	"slices"
@@ -162,6 +163,38 @@ func TestKeycloaksBackChannelLogoutEndsTheMatchingSessions(t *testing.T) {
 		if answer.StatusCode != http.StatusBadRequest || problemCode(body) != "invalid_logout_token" {
 			t.Errorf("a back-channel logout with %s answered %d %s, want 400 invalid_logout_token", c.name, answer.StatusCode, body)
 		}
+	}
+}
+
+// Logout tokens that name keys that the realm does not have make Identity fetch the realm's keys at
+// most once a second, even while Keycloak fails to give them (design section 05), so that a caller of
+// the back-channel logout cannot make Identity call Keycloak for each token it sends.
+func TestTokensOfUnknownKeysFetchTheRealmsKeysOnceASecondWhileKeycloakFails(t *testing.T) {
+	proxy := startLossyProxy(t, "", true)
+	in := newInputs(t, sharedPostgres.create(t))
+	in.keycloak = "https://" + lossyName + ":8443"
+	in.writeConfig(t)
+	instance := startIdentity(t, in)
+	instance.becomesReady(t, "before the logouts")
+
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expiry := time.Now().Add(time.Minute)
+	const tokens = 20
+	started := time.Now()
+	for n := range tokens {
+		token := realmLogoutToken(t, key, fmt.Sprintf("invented-%d", n), rand.Text(), &expiry)
+		if answer, body := instance.logout(t, token); answer.StatusCode < 400 {
+			t.Errorf("a logout token of an unknown key answered %s, want a refusal", describeAnswer(answer, body))
+		}
+	}
+	elapsed := time.Since(started)
+	fetches := strings.Count(output(proxy), "refused the realm's keys")
+	if most := int(elapsed/time.Second) + 2; fetches < 1 || fetches > most {
+		t.Errorf("%d logout tokens of unknown keys in %s fetched the realm's keys %d times, want 1 to %d",
+			tokens, elapsed.Round(time.Millisecond), fetches, most)
 	}
 }
 
