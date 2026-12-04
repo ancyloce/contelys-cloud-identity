@@ -3,6 +3,7 @@ package httpapi
 import (
 	"encoding/json"
 	"net/http"
+	"unicode/utf8"
 
 	"go.opentelemetry.io/otel/trace"
 
@@ -26,7 +27,8 @@ const (
 	targetNotPermittedTitle = "The caller may not call the target."
 )
 
-// idLimit is the most characters that the problem body gives requestId and correlationId.
+// idLimit is the most bytes that the problem body gives requestId and correlationId, which keeps
+// them within the 128 characters of the contract.
 const idLimit = 128
 
 // writeProblem answers r with status and the problem body of Identity's contract with code and
@@ -50,10 +52,14 @@ func writeProblem(w http.ResponseWriter, r *http.Request, status int, code gen.I
 	_ = json.NewEncoder(w).Encode(body)
 }
 
-// limited cuts s to idLimit bytes.
+// limited cuts s to idLimit bytes, at the start of a character, so that no character is split.
 func limited(s string) string {
-	if len(s) > idLimit {
-		return s[:idLimit]
+	if len(s) <= idLimit {
+		return s
 	}
-	return s
+	n := idLimit
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
 }

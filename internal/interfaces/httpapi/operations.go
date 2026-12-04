@@ -56,6 +56,9 @@ var SignInOutcomes = []string{SignInCompleted, SignInFailed, SignInNotActive, Si
 // limitKeyHeader is the header of an admitted answer that carries the limit key (design section 05).
 const limitKeyHeader = "X-Contelys-Limit-Key"
 
+// originHeader is the Origin header, as the generated stubs name its parameter.
+const originHeader = "Origin"
+
 // The cookies of a browser at Identity (design section 04).
 const (
 	signInCookie  = "__Host-sign-in"
@@ -69,9 +72,9 @@ func cookie(name, value string, maxAge int, sameSite http.SameSite) *http.Cookie
 	return &http.Cookie{Name: name, Value: value, Path: "/", MaxAge: maxAge, Secure: true, HttpOnly: true, SameSite: sameSite}
 }
 
-// operations serves the operations of Identity's contract. An operation that its ticket has not
-// built yet answers 503 unavailable, which every operation of the contract may answer, with
-// Cache-Control no-store, which those of registration and sign-in require.
+// operations serves the operations of Identity's contract. An operation that cannot be completed
+// answers 503 unavailable, which every operation of the contract may answer, with Cache-Control
+// no-store, which those of registration and sign-in require.
 type operations struct {
 	UseCases
 }
@@ -212,7 +215,7 @@ func (o operations) GetMe(w http.ResponseWriter, r *http.Request) {
 
 // Authenticate decides admission for Edge (design section 05). An admitted request gets the internal
 // token and the limit key, and no body and no cookie. A request that breaks the cross-site rule or
-// whose principal is not active gets 403, and a request without a live session 401 with
+// whose principal is not active gets 403, and a request without a session that admits it 401 with
 // WWW-Authenticate: Session. A call whose forwarded headers are outside the form that Edge always
 // sends is Edge's defect, and gets 503 like any call that Identity cannot decide.
 func (o operations) Authenticate(w http.ResponseWriter, r *http.Request, params gen.AuthenticateParams) {
@@ -451,12 +454,18 @@ func unavailable(w http.ResponseWriter, r *http.Request) {
 
 // invalidParameter answers a request whose parameters do not match the contract. On the
 // authentication endpoint it answers 503: a call that lacks or misforms a header that Edge always
-// sends is Edge's defect (design section 05). The headers there that the client controls, the cookie,
-// Origin and the trace context, are refused for nothing, so admission must decide on them by the
-// cross-site and session rules instead, not reach this answer. Every other operation answers 400
+// sends is Edge's defect (design section 05). The headers there that the client controls are refused
+// for nothing: the stubs take any one cookie, Origin and trace context, the router leaves one trace
+// context, and a repeated Origin carries no one origin that is the application origin, so it breaks
+// the cross-site rule and is answered 403 cross_site_request. Every other operation answers 400
 // invalid_request, which says nothing about any account.
-func invalidParameter(w http.ResponseWriter, r *http.Request, _ error) {
+func invalidParameter(w http.ResponseWriter, r *http.Request, err error) {
 	if r.Pattern == authenticationPattern {
+		var repeated *gen.TooManyValuesForParamError
+		if errors.As(err, &repeated) && repeated.ParamName == originHeader {
+			writeProblem(w, r, http.StatusForbidden, gen.IdentityErrorCodeCrossSiteRequest, crossSiteTitle)
+			return
+		}
 		unavailable(w, r)
 		return
 	}

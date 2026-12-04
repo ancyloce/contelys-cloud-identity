@@ -19,9 +19,9 @@ import (
 var (
 	// ErrCrossSite is a request that breaks the cross-site rule.
 	ErrCrossSite = errors.New("the request breaks the cross-site rule")
-	// ErrNoSession is a request without a live session: no cookie, or a cookie that is no session's
-	// value, or a session that has ended or passed one of its limits.
-	ErrNoSession = errors.New("no live session")
+	// ErrNoSession is a request without a session that admits it: no cookie, or a cookie that is no
+	// session's value, or a session that has ended or passed one of its limits.
+	ErrNoSession = errors.New("no session that admits the request")
 	// ErrNotActive is a session whose principal is disabled or erased.
 	ErrNotActive = errors.New("the principal is not active")
 )

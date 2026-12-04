@@ -76,8 +76,11 @@ func TestASignOutEndsTheSessionAndKeycloaksLoginSession(t *testing.T) {
 		return strings.Contains(output(instance.container), `"msg":"a back-channel logout was received","sessions_ended":0`),
 			"Identity has logged no back-channel logout for the deleted login session"
 	})
-	time.Sleep(3 * time.Second)
-	if endings := ofType(eventsOf(t, first.principal, time.Minute, always), sessionEnded); len(endings) != 1 {
+	everythingPublished(t, instance)
+	endings = eventsOf(t, first.principal, time.Minute, func(events []published) bool {
+		return len(ofType(events, sessionEnded)) >= 1
+	})
+	if endings := ofType(endings, sessionEnded); len(endings) != 1 {
 		t.Errorf("one sign-out published %d SessionEnded: %+v", len(endings), endings)
 	}
 	_, admitted, admittedBody := instance.authenticate(t, second.cookie)

@@ -34,13 +34,15 @@ func TestARequestWithoutASessionGets401(t *testing.T) {
 // I07: Identity refuses a request whose Origin is not the application origin, and a request with an
 // unsafe method that carries no Origin, before it looks at the session (design sections 04 and 05,
 // ADR 0051). A WebSocket handshake is a GET that always carries an Origin, so one from another origin
-// is refused too. A request from the application origin, and a safe one without an Origin, are
-// admitted.
+// is refused too, and so is a request that repeats Origin, which carries no one origin that is the
+// application origin. A request from the application origin, and a safe one without an Origin, are
+// admitted, also with a repeated trace context, which Identity ignores (design section 05).
 func TestARequestFromAnotherOriginIsRefused(t *testing.T) {
 	k, instance := signInEnvironment(t)
 	browser := instance.signIn(t, k)
 	elsewhere, empty, null := "https://elsewhere.example.test", "", "null"
 	application := applicationOrigin
+	parent := "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
 
 	for _, c := range []struct {
 		name   string
@@ -57,6 +59,9 @@ func TestARequestFromAnotherOriginIsRefused(t *testing.T) {
 		{"an unsafe method from the application origin", edgeCall{cookie: browser.cookie, method: http.MethodPost, origin: &application}, http.StatusOK, ""},
 		{"a WebSocket handshake from the application origin", edgeCall{cookie: browser.cookie, method: http.MethodGet, origin: &application, websocket: true}, http.StatusOK, ""},
 		{"a safe method without Origin", edgeCall{cookie: browser.cookie, method: http.MethodHead}, http.StatusOK, ""},
+		{"a repeated Origin", edgeCall{cookie: browser.cookie, method: http.MethodGet, header: http.Header{"Origin": {application, application}}}, http.StatusForbidden, "cross_site_request"},
+		{"a repeated traceparent", edgeCall{cookie: browser.cookie, header: http.Header{"Traceparent": {parent, parent}}}, http.StatusOK, ""},
+		{"a repeated tracestate", edgeCall{cookie: browser.cookie, header: http.Header{"Traceparent": {parent}, "Tracestate": {"a=1", "b=2"}}}, http.StatusOK, ""},
 	} {
 		_, answer, body := instance.call(t, c.call)
 		if c.status == http.StatusOK {

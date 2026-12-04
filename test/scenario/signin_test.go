@@ -200,11 +200,11 @@ func TestTwoCallbacksForTheSameSubjectGiveOnePrincipal(t *testing.T) {
 		t.Errorf("%d sign-ins give %d sessions, want one each", callbacks, len(sessions))
 	}
 
-	// The first sign-in's transaction published the one PrincipalRegistered, at revision 1.
+	// The first sign-in's transaction published the one PrincipalRegistered, at revision 1. Once the
+	// outbox is empty, the topic holds every event that the sign-ins wrote.
+	everythingPublished(t, instance)
 	for principal := range principals {
-		eventsOf(t, principal, time.Minute, func(events []published) bool { return len(events) >= 1 })
-		time.Sleep(3 * time.Second)
-		registered := ofType(eventsOf(t, principal, time.Minute, always), principalRegistered)
+		registered := ofType(eventsOf(t, principal, time.Minute, func(events []published) bool { return len(events) >= 1 }), principalRegistered)
 		if len(registered) != 1 || registered[0].Revision != 1 || registered[0].AuthorityVersion != 1 {
 			t.Errorf("%d sign-ins of one subject published %+v, want one PrincipalRegistered at revision 1", callbacks, registered)
 		} else {
@@ -344,7 +344,7 @@ func (i *identity) recipient(t *testing.T) *tokens.Verifier {
 // keySet lists the key IDs of Identity's key set, which any caller reads without a token.
 func (i *identity) keySet(t *testing.T) []string {
 	t.Helper()
-	answer, body := i.do(t, http.MethodGet, "/internal/v1/keys", nil, nil)
+	answer, body := i.do(t, http.MethodGet, keySetPath, nil, nil)
 	var set struct {
 		Keys []struct{ Kid, Kty, Crv, Alg, Use, X string }
 	}

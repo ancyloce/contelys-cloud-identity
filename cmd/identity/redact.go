@@ -256,9 +256,9 @@ func redactAttributes(attributes []attribute.KeyValue) []attribute.KeyValue {
 	return clean
 }
 
-// originOf is the scheme and the host of the URL address, without its path and its query.
-func originOf(address string) string {
-	parsed, err := url.Parse(address)
+// originOf is the scheme and the host of the URL link, without its path and its query.
+func originOf(link string) string {
+	parsed, err := url.Parse(link)
 	if err != nil || parsed.Host == "" {
 		return redacted
 	}

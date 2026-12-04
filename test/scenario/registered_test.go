@@ -140,7 +140,7 @@ func (r *registeredService) install(w http.ResponseWriter, request *http.Request
 func (r *registeredService) trust(t *testing.T, instance *identity) {
 	t.Helper()
 	verifier := tokens.New(tokens.Options{
-		KeySet:     instance.url(t, "/internal/v1/keys"),
+		KeySet:     instance.url(t, keySetPath),
 		Client:     &http.Client{Transport: &http.Transport{TLSClientConfig: trust(identityName)}, Timeout: 5 * time.Second},
 		Deployable: registeredSlug,
 	})

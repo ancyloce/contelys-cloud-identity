@@ -14,8 +14,12 @@ import (
 	"go.yaml.in/yaml/v3"
 )
 
-// authenticationPath is the path of the authentication endpoint in Identity's contract.
-const authenticationPath = "/internal/v1/authentication"
+// authenticationPath is the path of the authentication endpoint in Identity's contract, and
+// keySetPath that of Identity's key set.
+const (
+	authenticationPath = "/internal/v1/authentication"
+	keySetPath         = "/internal/v1/keys"
+)
 
 // Identity asks every caller for a client certificate and requires one named edge on the
 // authentication endpoint alone, so that it hands out internal tokens to Edge alone, while every

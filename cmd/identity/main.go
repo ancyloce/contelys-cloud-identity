@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -50,7 +51,7 @@ import (
 )
 
 // slug is Identity's slug, which names it in its telemetry and which its certificate carries.
-const slug = "identity"
+const slug = issuing.Self
 
 // settings is Identity's configuration. Every path names a file that the deployment mounts; the
 // secrets among them reach Identity only as files (ADR 0020).
@@ -175,7 +176,8 @@ func validate(s settings) error {
 			return errors.New("telemetry.collector_url is an https address")
 		}
 	}
-	for deployable, digests := range s.SecretDigests {
+	for _, deployable := range slices.Sorted(maps.Keys(s.SecretDigests)) {
+		digests := s.SecretDigests[deployable]
 		if !issuing.IsSlug(deployable) {
 			return fmt.Errorf("secret_digests: %q is not a deployable's slug", deployable)
 		}
@@ -470,7 +472,7 @@ func serve(ctx context.Context, args []string, out io.Writer) int {
 			Edge: values.Edge.InternalURL,
 			// Each call carries its trace to the registered domain service (ADR 0026).
 			HTTP: &http.Client{
-				Transport: telemetry.Transport(&http.Transport{TLSClientConfig: &tls.Config{RootCAs: authority, ServerName: edgeName}}),
+				Transport: telemetry.Transport(&http.Transport{TLSClientConfig: &tls.Config{RootCAs: authority, ServerName: httpapi.EdgeName}}),
 				Timeout:   edgeTimeout,
 			},
 			// Identity mints the workload tokens of its own calls in process (design section 06).
@@ -513,11 +515,11 @@ func serve(ctx context.Context, args []string, out io.Writer) int {
 	}
 	verifier := tokens.New(tokens.Options{
 		KeySet:     "https://" + own + "/internal/v1/keys",
-		Client:     &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: authority, ServerName: slug}}, Timeout: keycloakTimeout},
+		Client:     &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: authority, ServerName: slug}}, Timeout: keySetTimeout},
 		Deployable: slug,
 	})
 
-	router := httpapi.New(func() (string, string) {
+	router, err := httpapi.New(func() (string, string) {
 		snapshot := store.Current()
 		return snapshot.Revision, snapshot.Digest
 	}, httpapi.UseCases{
@@ -531,7 +533,7 @@ func serve(ctx context.Context, args []string, out io.Writer) int {
 		Workloads:    workloads,
 		SignedIn:     ownSignals.signedIn,
 		Logger:       logger,
-	}, verifier, ownSignals.scrape,
+	}, topicRead.Load, verifier, ownSignals.scrape,
 		// Readiness says that Identity can decide admission (design section 12). Whether Keycloak
 		// answers and whether the jobs run are series of the signals, and whether the relay publishes
 		// is a check that does not take the instance out of routing.
@@ -546,11 +548,15 @@ func serve(ctx context.Context, args []string, out io.Writer) int {
 		}},
 		health.Check{Name: "relay", Required: false, Run: relay.Check},
 	)
+	if err != nil {
+		logger.Error("the routes could not be registered", "error", err)
+		return 1
+	}
 	server := &http.Server{
 		Addr:              values.Listen,
 		Handler:           router,
 		TLSConfig:         tlsConfig,
-		ReadHeaderTimeout: 5 * time.Second,
+		ReadHeaderTimeout: headerTimeout,
 		ErrorLog:          slog.NewLogLogger(logger.Handler(), slog.LevelWarn),
 	}
 	served := make(chan error, 1)
@@ -563,7 +569,7 @@ func serve(ctx context.Context, args []string, out io.Writer) int {
 		return 1
 	case <-ctx.Done():
 	}
-	stopping, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	stopping, cancel := context.WithTimeout(context.WithoutCancel(ctx), stopTimeout)
 	defer cancel()
 	if err := server.Shutdown(stopping); err != nil {
 		logger.Error("the server did not stop in time", "error", err)
@@ -587,12 +593,19 @@ const callbackPath = "/api/identity/v1/session/callback"
 // keycloakTimeout bounds each call to Keycloak.
 const keycloakTimeout = 5 * time.Second
 
-// edgeName is the name that Edge's certificate carries (ADR 0039), and edgeTimeout bounds each call
-// through its internal listener. An installation waits for the protected writes in progress of its
-// principal to commit (ADR 0050), so it may take longer than a read.
+// edgeTimeout bounds each call through Edge's internal listener. An installation waits for the
+// protected writes in progress of its principal to commit (ADR 0050), so it may take longer than a
+// read.
+const edgeTimeout = 20 * time.Second
+
+// keySetTimeout bounds each read of Identity's own key set from its own listener.
+const keySetTimeout = 5 * time.Second
+
+// headerTimeout bounds how long a caller may take to send a request's headers, and stopTimeout how
+// long the server and the jobs may take to stop.
 const (
-	edgeName    = "edge"
-	edgeTimeout = 20 * time.Second
+	headerTimeout = 5 * time.Second
+	stopTimeout   = 10 * time.Second
 )
 
 // riverComponent marks the log lines that River writes itself.

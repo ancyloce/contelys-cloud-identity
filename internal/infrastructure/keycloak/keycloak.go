@@ -165,10 +165,9 @@ const clockSkew = 30 * time.Second
 // VerifyLogout verifies a logout token of Keycloak's back-channel logout, as section 2.6 of OpenID
 // Connect Back-Channel Logout 1.0 asks: its signature against the realm's keys with RS256 alone, its
 // issuer, its audience, the client identity, its time of issue and its expiry, which it must carry as
-// an ID token must, its event, and no nonce. It returns the
-// login-session identifier of the token's sid, which the client identity requires. It returns
-// signin.ErrInvalidLogoutToken when the token does not hold, and any other error when the realm's
-// keys cannot be reached.
+// an ID token must, its event, and no nonce. It returns the login-session identifier of the token's
+// sid, which the client identity requires. It returns signin.ErrInvalidLogoutToken when the token
+// does not hold, and any other error when the realm's keys cannot be reached.
 func (k *Keycloak) VerifyLogout(ctx context.Context, token string) (string, error) {
 	var unreachable error
 	payload, err := k.keys.VerifySignature(withKeyFailure(ctx, &unreachable), token)

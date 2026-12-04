@@ -101,9 +101,11 @@ func TestEveryImportPointsInward(t *testing.T) {
 			}
 		}
 	}
-	// A check that finds no package of a layer would pass by checking nothing.
-	if checked["interfaces"] == 0 || checked["infrastructure"] == 0 {
-		t.Errorf("the check found the packages %v of each layer, which leaves out a layer that Identity has", checked)
+	// A check that finds no package of a layer would pass by checking nothing. Identity has all four.
+	for _, layer := range layers {
+		if checked[layer] == 0 {
+			t.Errorf("the check found the packages %v of each layer, and none of %s", checked, layer)
+		}
 	}
 }
 

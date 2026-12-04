@@ -172,10 +172,12 @@ func TestARecordOfATypeThatThisVersionDoesNotKnowRaisesItsPrincipalsRevision(t *
 	}
 }
 
-// An instance that starts while Kafka cannot be reached stays not ready, because without reading its
-// own topic it cannot know whether a restore left a revocation out, and the instances that already run
-// keep admitting, because admission does not need Kafka. Once Kafka can be reached, the instance reads
-// its topic and becomes ready (design section 12, R15 of the plan).
+// An instance that starts while Kafka cannot be reached stays not ready, and answers every operation
+// but its key set 503, because without reading its own topic it cannot know whether a restore left a
+// revocation out, and Edge sends calls to every instance when none is ready (Identity ADR 0008). The
+// instances that already run keep admitting, because admission does not need Kafka. Once Kafka can be
+// reached, the instance reads its topic, becomes ready and admits (design section 12, R15 of the
+// plan).
 func TestAnInstanceThatStartsWhileKafkaCannotBeReachedStaysNotReady(t *testing.T) {
 	k := startKeycloak(t)
 	database := sharedPostgres.database(t)
@@ -193,11 +195,18 @@ func TestAnInstanceThatStartsWhileKafkaCannotBeReachedStaysNotReady(t *testing.T
 	if _, answer, body := running.authenticate(t, browser.cookie); answer.StatusCode != http.StatusOK {
 		t.Errorf("the running instance answered %d %s while Kafka could not be reached, want 200", answer.StatusCode, body)
 	}
+	_, answer, body := starting.authenticate(t, browser.cookie)
+	expectRefused(t, "the admission at an instance that has not read its topic", answer, body, http.StatusServiceUnavailable, "unavailable")
+	if answer, body := starting.do(t, http.MethodGet, keySetPath, nil, nil); answer.StatusCode != http.StatusOK {
+		t.Errorf("the key set at an instance that has not read its topic answered %d %s, want 200", answer.StatusCode, body)
+	}
 	unpause()
 	eventually(t, 2*time.Minute, func() (bool, string) {
 		status, r := starting.readiness(t)
 		return status == http.StatusOK && r.Ready, "once Kafka can be reached: " + describe(status, r)
 	})
+	_, admitted, admittedBody := starting.authenticate(t, browser.cookie)
+	expectAdmitted(t, "the admission once the topic is read", admitted, admittedBody)
 }
 
 // startSignedInIdentityUnready starts an instance as startSignedInIdentity does, without waiting until

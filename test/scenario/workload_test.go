@@ -249,7 +249,7 @@ func (i *identity) workloadToken(t *testing.T, slug, target string) string {
 func (i *identity) recipientAt(t *testing.T, slug string) *tokens.Verifier {
 	t.Helper()
 	return tokens.New(tokens.Options{
-		KeySet:     i.url(t, "/internal/v1/keys"),
+		KeySet:     i.url(t, keySetPath),
 		Client:     &http.Client{Transport: &http.Transport{TLSClientConfig: trust(identityName)}, Timeout: 10 * time.Second},
 		Deployable: slug,
 	})

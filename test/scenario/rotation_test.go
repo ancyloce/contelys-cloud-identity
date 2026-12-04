@@ -198,7 +198,7 @@ func expectPublished(t *testing.T, instance *identity, when string, keys ...ed25
 // publishedKeys are the public keys of the instance's key set, by their values x of RFC 8037.
 func (i *identity) publishedKeys(t *testing.T) []string {
 	t.Helper()
-	answer, body := i.do(t, http.MethodGet, "/internal/v1/keys", nil, nil)
+	answer, body := i.do(t, http.MethodGet, keySetPath, nil, nil)
 	var set struct{ Keys []struct{ X string } }
 	if answer.StatusCode != http.StatusOK || json.Unmarshal(body, &set) != nil {
 		t.Fatalf("the key set answered %d %s", answer.StatusCode, body)
@@ -333,7 +333,7 @@ func (b *balancer) rollingRestart(t *testing.T, in *inputs, instances []*identit
 // slug.
 func (b *balancer) recipient(slug string) *tokens.Verifier {
 	return tokens.New(tokens.Options{
-		KeySet:     b.server.URL + "/internal/v1/keys",
+		KeySet:     b.server.URL + keySetPath,
 		Client:     &http.Client{Timeout: 10 * time.Second},
 		Deployable: slug,
 	})

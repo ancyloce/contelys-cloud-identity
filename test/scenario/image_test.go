@@ -37,7 +37,9 @@ func TestTheImageHoldsIdentityAloneUnderAUserThatIsNotRoot(t *testing.T) {
 		t.Errorf("the image runs as user %q, want a numeric user that is not root", inspected.Config.User)
 	}
 
-	saved, err := docker.ImageSave(ctx, []string{image})
+	// Saved by its ID, the archive holds this image alone, whatever other tags of the repository the
+	// machine holds.
+	saved, err := docker.ImageSave(ctx, []string{inspected.ID})
 	if err != nil {
 		t.Fatal(err)
 	}

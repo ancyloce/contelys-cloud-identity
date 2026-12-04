@@ -113,8 +113,8 @@ jobs:
           npx nx run identity:image
           npx nx run identity:contract-test
           npx nx run identity:scenario-test
-      # Until the organization exists, the image goes to the registry of the account that holds the
-      # repositories, and the version manifest pins it by digest, as Edge's does.
+      # The image goes to the registry of the account that holds the repositories (ADR 0067), and the
+      # version manifest pins it by digest, as Edge's does.
       - name: Push the image and tag the commit
         run: |
           image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/identity:v$VERSION"

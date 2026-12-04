@@ -79,6 +79,10 @@ func (w logged[T]) Work(ctx context.Context, job *river.Job[T]) error {
 // minimum in a registered domain service.
 const commandTimeout = 30 * time.Second
 
+// expiryTimeout bounds the job that removes the registration requests that the limit no longer
+// counts, and deletes their accounts.
+const expiryTimeout = 5 * time.Minute
+
 // repeats counts a run of job that repeats its commands to Keycloak: every attempt after the first.
 func repeats[T river.JobArgs](ctx context.Context, repeated Repeated, job *river.Job[T]) {
 	if job.Attempt > 1 {
@@ -137,7 +141,7 @@ type registrationExpiry struct {
 }
 
 func (w *registrationExpiry) Timeout(*river.Job[registration.Expiry]) time.Duration {
-	return 5 * time.Minute
+	return expiryTimeout
 }
 
 func (w *registrationExpiry) Work(ctx context.Context, _ *river.Job[registration.Expiry]) error {
@@ -199,7 +203,7 @@ func (w *installMinimum) Work(ctx context.Context, job *river.Job[revocation.Ins
 		return err
 	}
 	w.logger.InfoContext(ctx, "a registered domain service acknowledged the minimum authority version",
-		"operation", job.Args.Operation, "deployable", job.Args.Service)
+		"operation", job.Args.Operation, "deployable", job.Args.Deployable)
 	if succeeded {
 		w.logger.InfoContext(ctx, "the operation succeeded", "operation", job.Args.Operation)
 	}

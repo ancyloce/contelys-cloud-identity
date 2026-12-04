@@ -221,6 +221,18 @@ func eventsOf(t *testing.T, principal string, timeout time.Duration, holds func(
 	}
 }
 
+// everythingPublished waits until the relay of i has published every event of its outbox, which the
+// series outbox_lag_seconds says with 0: the relay deletes an event once Kafka holds it. A reading of
+// the topic that follows sees every event that the calls before it wrote, so that a scenario can
+// assert that no further event came.
+func everythingPublished(t *testing.T, i *identity) {
+	t.Helper()
+	eventually(t, time.Minute, func() (bool, string) {
+		lag, found := series(i.scrape(t), outboxLag)
+		return found && lag == 0, fmt.Sprintf("the oldest event of the outbox is %v s old (series found: %t)", lag, found)
+	})
+}
+
 // decode reads one record of the family: the message that its ce_type names, in the Protobuf binary
 // encoding, with its CloudEvents headers. It reports false for the type that publishUnknown writes,
 // which a subscriber skips as a type that it does not use (the family's contract).

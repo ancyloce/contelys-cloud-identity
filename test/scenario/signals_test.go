@@ -345,6 +345,7 @@ func TestALogLineRedactsWhatAnErrorFromOutsideCarries(t *testing.T) {
 // the same identifier.
 func TestALogLineOfARequestCarriesItsTraceIdentifier(t *testing.T) {
 	instance := startIdentity(t, newInputs(t, sharedPostgres.create(t)))
+	instance.becomesReady(t, "before the request")
 	trace := make([]byte, 16)
 	_, _ = rand.Read(trace)
 	id := hex.EncodeToString(trace)

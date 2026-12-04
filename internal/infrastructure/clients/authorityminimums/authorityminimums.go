@@ -33,17 +33,17 @@ type Client struct {
 
 var _ revocation.Minimums = Client{}
 
-// Install installs minimum as the minimum authority version of principal in service, and returns nil
+// Install installs minimum as the minimum authority version of principal in deployable, and returns nil
 // only for the acknowledgement, the answer 204. Any other answer acknowledges nothing, and the step is
 // repeated.
-func (c Client) Install(ctx context.Context, service, principal string, minimum int64) error {
-	token, err := c.Token(service)
+func (c Client) Install(ctx context.Context, deployable, principal string, minimum int64) error {
+	token, err := c.Token(deployable)
 	if err != nil {
-		return fmt.Errorf("a workload token for %s: %w", service, err)
+		return fmt.Errorf("a workload token for %s: %w", deployable, err)
 	}
 	// The generated client puts the operation's path under its base address, Edge's listener followed
-	// by the service's slug.
-	client, err := gen.NewClient(strings.TrimSuffix(c.Edge, "/")+"/"+url.PathEscape(service), gen.WithHTTPClient(c.HTTP),
+	// by the deployable's slug.
+	client, err := gen.NewClient(strings.TrimSuffix(c.Edge, "/")+"/"+url.PathEscape(deployable), gen.WithHTTPClient(c.HTTP),
 		gen.WithRequestEditorFn(func(_ context.Context, request *http.Request) error {
 			request.Header.Set("Authorization", "Bearer "+token)
 			return nil
@@ -58,7 +58,7 @@ func (c Client) Install(ctx context.Context, service, principal string, minimum 
 		if errors.As(err, &failed) {
 			err = failed.Err
 		}
-		return fmt.Errorf("the installation of a minimum in %s: %w", service, err)
+		return fmt.Errorf("the installation of a minimum in %s: %w", deployable, err)
 	}
 	defer answer.Body.Close()
 	if answer.StatusCode == http.StatusNoContent {
@@ -66,7 +66,7 @@ func (c Client) Install(ctx context.Context, service, principal string, minimum 
 	}
 	var problem gen.MinimumAuthorityVersionProblem
 	_ = json.NewDecoder(io.LimitReader(answer.Body, problemLimit)).Decode(&problem)
-	return fmt.Errorf("%s answered the installation of a minimum with %d %s", service, answer.StatusCode, problem.Code)
+	return fmt.Errorf("%s answered the installation of a minimum with %d %s", deployable, answer.StatusCode, problem.Code)
 }
 
 // problemLimit is the most bytes of a refusal's problem body that Install reads for its code.

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -89,7 +90,8 @@ func readAccessFile(path string) (bool, map[string][]string, error) {
 	if file.ProtectedWrites == nil || file.Operations == nil {
 		return false, nil, errors.New("protected_writes and operations are required")
 	}
-	for operation, callers := range file.Operations {
+	for _, operation := range slices.Sorted(maps.Keys(file.Operations)) {
+		callers := file.Operations[operation]
 		if !operationID.MatchString(operation) {
 			return false, nil, fmt.Errorf("%q is not an operationId", operation)
 		}

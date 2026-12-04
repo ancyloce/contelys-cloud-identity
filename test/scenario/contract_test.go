@@ -173,7 +173,7 @@ func TestIdentityAnswersAsItsContractSays(t *testing.T) {
 	expect("getMe", answer, body, http.StatusOK)
 	answer, body = instance.do(t, http.MethodGet, mePath, nil, nil)
 	expect("getMe without a token", answer, body, http.StatusUnauthorized)
-	answer, body = instance.do(t, http.MethodGet, "/internal/v1/keys", nil, nil)
+	answer, body = instance.do(t, http.MethodGet, keySetPath, nil, nil)
 	expect("the key set", answer, body, http.StatusOK)
 
 	workload := instance.workloadToken(t, "organization-access", identityName)

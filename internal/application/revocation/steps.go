@@ -33,7 +33,7 @@ type Accounts interface {
 // its slug, through the shared operation of ADR 0068. Install returns nil only for the
 // acknowledgement, the answer 204, which means that the stored minimum is at least minimum.
 type Minimums interface {
-	Install(ctx context.Context, service, principal string, minimum int64) error
+	Install(ctx context.Context, deployable, principal string, minimum int64) error
 }
 
 // Steps is the use case of the jobs that carry out the steps of the operations that Service records:
@@ -214,10 +214,10 @@ func (s Steps) Install(ctx context.Context, job Installation) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if err := s.Minimums.Install(ctx, job.Service, principal.ID, principal.AuthorityVersion); err != nil {
+	if err := s.Minimums.Install(ctx, job.Deployable, principal.ID, principal.AuthorityVersion); err != nil {
 		return false, err
 	}
-	return s.finish(ctx, progress.Operation.ID, operations.Step{Kind: operations.Minimum, Target: job.Service}, principal.AuthorityVersion, nil)
+	return s.finish(ctx, progress.Operation.ID, operations.Step{Kind: operations.Minimum, Target: job.Deployable}, principal.AuthorityVersion, nil)
 }
 
 // finish marks the operation's step done in one transaction, with the minimum that a registered
@@ -291,7 +291,7 @@ func (s Steps) Watch(ctx context.Context) ([]Overdue, error) {
 	var overdue []Overdue
 	for _, progress := range inProgress {
 		err := s.Store.Atomically(ctx, func(tx Tx) error {
-			return schedule(ctx, tx, operations.Operation{ID: progress.Operation.ID, Steps: progress.Pending})
+			return schedule(ctx, tx, progress.Operation.ID, progress.Pending)
 		})
 		if err != nil {
 			return nil, err

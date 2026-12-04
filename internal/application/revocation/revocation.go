@@ -89,10 +89,10 @@ type KeycloakCommands struct {
 func (KeycloakCommands) Kind() string { return "keycloak_commands" }
 
 // Installation is the job of one minimum step: it installs the minimum authority version of the
-// operation's principal in the registered domain service Service, by its slug (ADR 0068).
+// operation's principal in the registered domain service whose slug is Deployable (ADR 0068).
 type Installation struct {
-	Operation string `json:"operation"`
-	Service   string `json:"service"`
+	Operation  string `json:"operation"`
+	Deployable string `json:"deployable"`
 }
 
 // Kind names the job.
@@ -152,7 +152,7 @@ func (s Service) Start(ctx context.Context, r Request) (string, error) {
 		if err := tx.Record(ctx, operation); err != nil {
 			return err
 		}
-		return schedule(ctx, tx, operation)
+		return schedule(ctx, tx, operation.ID, operation.Steps)
 	})
 	if err != nil {
 		return "", err
@@ -202,16 +202,17 @@ func publish(ctx context.Context, tx signin.Publisher, kind principals.EventKind
 	return tx.Publish(ctx, principals.Event{Kind: kind, Principal: principal, AuthorityVersion: authorityVersion, Revision: revision})
 }
 
-// schedule records the jobs of the operation's steps: one for its Keycloak steps, which are commands to
-// one account, and one for each registered domain service that must acknowledge.
-func schedule(ctx context.Context, tx Tx, operation operations.Operation) error {
+// schedule records the jobs of the steps of the operation that id names: one for its Keycloak steps,
+// which are commands to one account, and one for each registered domain service that must
+// acknowledge.
+func schedule(ctx context.Context, tx Tx, id string, steps []operations.Step) error {
 	keycloak := false
-	for _, step := range operation.Steps {
+	for _, step := range steps {
 		switch step.Kind {
 		case operations.Keycloak:
 			keycloak = true
 		case operations.Minimum:
-			if err := tx.Schedule(ctx, Installation{Operation: operation.ID, Service: step.Target}); err != nil {
+			if err := tx.Schedule(ctx, Installation{Operation: id, Deployable: step.Target}); err != nil {
 				return err
 			}
 		}
@@ -219,5 +220,5 @@ func schedule(ctx context.Context, tx Tx, operation operations.Operation) error 
 	if !keycloak {
 		return nil
 	}
-	return tx.Schedule(ctx, KeycloakCommands{Operation: operation.ID})
+	return tx.Schedule(ctx, KeycloakCommands{Operation: id})
 }

@@ -85,7 +85,7 @@ func (s Service) Reapply(ctx context.Context, events []principals.Event) (Reappl
 			if err := tx.Record(ctx, operation); err != nil {
 				return err
 			}
-			if err := schedule(ctx, tx, operation); err != nil {
+			if err := schedule(ctx, tx, operation.ID, operation.Steps); err != nil {
 				return err
 			}
 			result.Operations++
