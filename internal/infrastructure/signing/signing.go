@@ -10,7 +10,6 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/pem"
-	"errors"
 	"fmt"
 	"os"
 	"slices"
@@ -130,17 +129,11 @@ func (k *Keys) load() (*loaded, error) {
 		return keys, nil
 	}
 	keys := &loaded{}
-	internalID, err := keys.add(k.files.Internal, internalType, &keys.internalSigner)
-	if err != nil {
+	if _, err := keys.add(k.files.Internal, internalType, &keys.internalSigner); err != nil {
 		return nil, fmt.Errorf("the internal keys: %w", err)
 	}
-	workloadID, err := keys.add(k.files.Workload, workloadType, &keys.workloadSigner)
-	if err != nil {
+	if _, err := keys.add(k.files.Workload, workloadType, &keys.workloadSigner); err != nil {
 		return nil, fmt.Errorf("the workload keys: %w", err)
-	}
-	// Each kind has a key of its own, so that a token of one kind cannot pass as the other (ADR 0052).
-	if internalID == workloadID {
-		return nil, errors.New("the internal and the workload signing keys are the same key")
 	}
 	k.current.CompareAndSwap(nil, keys)
 	return k.current.Load(), nil
@@ -153,7 +146,7 @@ func (l *loaded) add(files KeyFiles, typ jose.ContentType, signer *jose.Signer) 
 	if err != nil {
 		return "", fmt.Errorf("the signing key: %w", err)
 	}
-	id, err := l.publish(private.Public().(ed25519.PublicKey))
+	id, err := l.publish(private.Public().(ed25519.PublicKey), string(typ))
 	if err != nil {
 		return "", err
 	}
@@ -167,21 +160,27 @@ func (l *loaded) add(files KeyFiles, typ jose.ContentType, signer *jose.Signer) 
 		if err != nil {
 			return "", fmt.Errorf("a published key: %w", err)
 		}
-		if _, err := l.publish(public); err != nil {
+		if _, err := l.publish(public, string(typ)); err != nil {
 			return "", err
 		}
 	}
 	return id, nil
 }
 
-// publish adds key to the key set, unless it is there already, and returns its ID.
-func (l *loaded) publish(key ed25519.PublicKey) (string, error) {
+// publish adds key to the key set for tokens of the type typ, unless it is there already, and returns
+// its ID. Each kind has keys of its own, so that a token of one kind cannot pass as the other, and a
+// recipient accepts a key for the kind that the key set names alone (ADR 0052): a key that the set
+// holds for the other type is refused.
+func (l *loaded) publish(key ed25519.PublicKey, typ string) (string, error) {
 	id, err := keyID(key)
 	if err != nil {
 		return "", err
 	}
-	if !slices.ContainsFunc(l.published, func(k tokens.PublicKey) bool { return k.ID == id }) {
-		l.published = append(l.published, tokens.PublicKey{ID: id, Key: key})
+	switch index := slices.IndexFunc(l.published, func(k tokens.PublicKey) bool { return k.ID == id }); {
+	case index < 0:
+		l.published = append(l.published, tokens.PublicKey{ID: id, Key: key, TokenType: typ})
+	case l.published[index].TokenType != typ:
+		return "", fmt.Errorf("the key %s is a key of both kinds of token", id)
 	}
 	return id, nil
 }
