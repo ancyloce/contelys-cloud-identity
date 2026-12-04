@@ -146,11 +146,17 @@ type postgresServer struct {
 	alias     string
 }
 
-// startPostgres starts a PostgreSQL at alias on the run's network and creates the role identity in it.
+// startPostgres starts a PostgreSQL at alias on the run's network, which serves TLS with a certificate
+// for alias from the run's authority, and creates the role identity in it.
 func startPostgres(ctx context.Context, alias string) (*postgresServer, error) {
+	certificate, key, _, err := ca.IssueCertificate(alias)
+	if err != nil {
+		return nil, err
+	}
 	c, err := postgres.Run(ctx, postgresImage,
 		postgres.WithUsername("admin"), postgres.WithPassword(rand.Text()),
-		postgres.BasicWaitStrategies(), network.WithNetwork([]string{alias}, dockerNetwork))
+		postgres.BasicWaitStrategies(), network.WithNetwork([]string{alias}, dockerNetwork),
+		servesTLS(certificate, key))
 	if err != nil {
 		return nil, err
 	}
@@ -161,6 +167,29 @@ func startPostgres(ctx context.Context, alias string) (*postgresServer, error) {
 		return nil, err
 	}
 	return d, nil
+}
+
+// servesTLS makes PostgreSQL serve TLS with certificate and key. PostgreSQL reads a key only when its
+// own user owns it with mode 0600, so the container installs both files so before the image's
+// entrypoint starts the server with the module's command.
+func servesTLS(certificate, key []byte) testcontainers.CustomizeRequestOption {
+	const install = `install -o postgres -g postgres -m 0600 /tls/server.key /var/lib/postgresql/server.key &&
+install -o postgres -g postgres -m 0644 /tls/server.crt /var/lib/postgresql/server.crt &&
+exec docker-entrypoint.sh "$@" -c ssl=on -c ssl_cert_file=/var/lib/postgresql/server.crt -c ssl_key_file=/var/lib/postgresql/server.key`
+	return func(request *testcontainers.GenericContainerRequest) error {
+		request.Files = append(request.Files,
+			testcontainers.ContainerFile{Reader: bytes.NewReader(certificate), ContainerFilePath: "/tls/server.crt", FileMode: 0o644},
+			testcontainers.ContainerFile{Reader: bytes.NewReader(key), ContainerFilePath: "/tls/server.key", FileMode: 0o600})
+		request.Entrypoint = []string{"sh", "-c", install, "sh"}
+		return nil
+	}
+}
+
+// databaseURL is the address at which Identity reaches the database name on the PostgreSQL at alias,
+// without a password, over TLS that verifies the server's certificate for alias against the run's
+// authority, as an installation's address does.
+func databaseURL(alias, name string) string {
+	return fmt.Sprintf("postgres://identity@%s:5432/%s?sslmode=verify-full&sslrootcert=%s/%s", alias, name, inputsDir, trustStore)
 }
 
 func (d *postgresServer) exec(ctx context.Context, sql string) error {
@@ -229,7 +258,7 @@ func (d *postgresServer) database(t *testing.T) *scenarioDatabase {
 	if err := d.seedPositions(context.Background(), name); err != nil {
 		t.Fatalf("the positions of the database %s: %v", name, err)
 	}
-	return &scenarioDatabase{server: d, name: name, url: fmt.Sprintf("postgres://identity@%s:5432/%s?sslmode=disable", d.alias, name)}
+	return &scenarioDatabase{server: d, name: name, url: databaseURL(d.alias, name)}
 }
 
 // seedPositions creates the outbox's tables in the database name, as the role identity, with the
