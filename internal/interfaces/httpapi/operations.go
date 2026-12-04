@@ -261,7 +261,8 @@ func edgeForm(params gen.AuthenticateParams) bool {
 		len(params.XForwardedHost) <= forwardedHostMax && len(params.XRequestId) <= requestIDMax
 }
 
-// GetKeys publishes the keys that verify Identity's tokens, as Ed25519 keys of RFC 8037.
+// GetKeys publishes the keys that verify Identity's tokens, as Ed25519 keys of RFC 8037, each with the
+// typ of the tokens that it verifies in token_type, for which alone a recipient accepts it (ADR 0052).
 func (o operations) GetKeys(w http.ResponseWriter, r *http.Request) {
 	keys, err := o.KeySet.Keys()
 	if err != nil {
@@ -273,6 +274,7 @@ func (o operations) GetKeys(w http.ResponseWriter, r *http.Request) {
 		set.Keys = append(set.Keys, gen.Ed25519Key{
 			Kty: gen.OKP, Crv: gen.Ed25519, Alg: gen.EdDSA, Use: gen.Sig,
 			Kid: key.ID, X: base64.RawURLEncoding.EncodeToString(key.Key),
+			TokenType: gen.Ed25519KeyTokenType(key.TokenType),
 		})
 	}
 	w.Header().Set("Content-Type", "application/json")

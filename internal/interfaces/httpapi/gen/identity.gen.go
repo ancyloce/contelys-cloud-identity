@@ -60,6 +60,24 @@ func (e Ed25519KeyKty) Valid() bool {
 	}
 }
 
+// Defines values for Ed25519KeyTokenType.
+const (
+	InternalJwt Ed25519KeyTokenType = "internal+jwt"
+	WorkloadJwt Ed25519KeyTokenType = "workload+jwt"
+)
+
+// Valid indicates whether the value is a known member of the Ed25519KeyTokenType enum.
+func (e Ed25519KeyTokenType) Valid() bool {
+	switch e {
+	case InternalJwt:
+		return true
+	case WorkloadJwt:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for Ed25519KeyUse.
 const (
 	Sig Ed25519KeyUse = "sig"
@@ -168,7 +186,10 @@ type Ed25519Key struct {
 	Crv Ed25519KeyCrv `json:"crv"`
 	Kid string        `json:"kid"`
 	Kty Ed25519KeyKty `json:"kty"`
-	Use Ed25519KeyUse `json:"use"`
+
+	// TokenType The `typ` of the tokens that the key verifies. A recipient accepts the key for no other kind of token (ADR 0052).
+	TokenType Ed25519KeyTokenType `json:"token_type"`
+	Use       Ed25519KeyUse       `json:"use"`
 
 	// X The public key, base64url without padding.
 	X string `json:"x"`
@@ -183,18 +204,21 @@ type Ed25519KeyCrv string
 // Ed25519KeyKty defines model for Ed25519Key.Kty.
 type Ed25519KeyKty string
 
+// Ed25519KeyTokenType The `typ` of the tokens that the key verifies. A recipient accepts the key for no other kind of token (ADR 0052).
+type Ed25519KeyTokenType string
+
 // Ed25519KeyUse defines model for Ed25519Key.Use.
 type Ed25519KeyUse string
 
 // FoundPrincipal defines model for FoundPrincipal.
 type FoundPrincipal struct {
-	// Address Present unless the principal is erased. Always verified.
+	// Address Present unless the principal is erased, or is a disabled principal that Identity recorded after a restore, as for `name`. Always verified.
 	Address *Address `json:"address,omitempty"`
 
 	// Id The identifier of a principal. It is random, never reused, and opaque to every caller, which compares it as a string.
 	Id PrincipalId `json:"id"`
 
-	// Name Present unless the principal is erased.
+	// Name Present unless the principal is erased, or is a disabled principal that Identity recorded after a restore because it was registered after the restore point, whose name Identity never learned (Identity ADR 0008).
 	Name  *Name          `json:"name,omitempty"`
 	State PrincipalState `json:"state"`
 }
