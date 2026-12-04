@@ -53,7 +53,7 @@ func TestASigningKeyRotatesInTwoRevisionsWithoutAFailedVerification(t *testing.T
 	in.writeConfig(t)
 	instances = edge.rollingRestart(t, in, instances, func(running []*identity) { r.verifyAll(t, running, "while revision 1 rolls out") })
 	r.expectSigners(t, instances[1], "revision 1", oldInternal, oldWorkload)
-	expectPublished(t, instances[1], "revision 1", oldInternal, oldWorkload, newInternal, newWorkload)
+	expectPublished(t, instances[1], "revision 1", []ed25519.PublicKey{oldInternal, newInternal}, []ed25519.PublicKey{oldWorkload, newWorkload})
 
 	// Revision 2 signs with the new keys and still publishes the old ones. Before the last instance
 	// restarts, it issues the last tokens that the old keys sign.
@@ -76,7 +76,7 @@ func TestASigningKeyRotatesInTwoRevisionsWithoutAFailedVerification(t *testing.T
 		}
 	})
 	r.expectSigners(t, instances[1], "revision 2", newInternal, newWorkload)
-	expectPublished(t, instances[1], "revision 2", oldInternal, oldWorkload, newInternal, newWorkload)
+	expectPublished(t, instances[1], "revision 2", []ed25519.PublicKey{oldInternal, newInternal}, []ed25519.PublicKey{oldWorkload, newWorkload})
 	if !verifies(lastInternal, oldInternal) || !verifies(lastWorkload, oldWorkload) {
 		t.Fatal("the last tokens of revision 1 are not signed with the old keys")
 	}
@@ -182,30 +182,41 @@ func (r *rotation) expectSigners(t *testing.T, instance *identity, when string, 
 	}
 }
 
-// expectPublished checks that the key set of instance holds keys and no other key, by their values x
-// of RFC 8037.
-func expectPublished(t *testing.T, instance *identity, when string, keys ...ed25519.PublicKey) {
+// expectPublished checks that the key set of instance holds the keys internal for internal tokens and
+// workload for workload tokens, and no other key, by their values x of RFC 8037 and their token_type.
+func expectPublished(t *testing.T, instance *identity, when string, internal, workload []ed25519.PublicKey) {
 	t.Helper()
 	var want []string
-	for _, key := range keys {
-		want = append(want, base64.RawURLEncoding.EncodeToString(key))
+	for _, kind := range []struct {
+		typ  string
+		keys []ed25519.PublicKey
+	}{{"internal+jwt", internal}, {"workload+jwt", workload}} {
+		for _, key := range kind.keys {
+			want = append(want, base64.RawURLEncoding.EncodeToString(key)+" "+kind.typ)
+		}
 	}
 	if published := instance.publishedKeys(t); !slices.Equal(slices.Sorted(slices.Values(published)), slices.Sorted(slices.Values(want))) {
 		t.Errorf("the key set of %s holds %v, want %v", when, published, want)
 	}
 }
 
-// publishedKeys are the public keys of the instance's key set, by their values x of RFC 8037.
+// publishedKeys are the public keys of the instance's key set, by their values x of RFC 8037, each
+// followed by its token_type.
 func (i *identity) publishedKeys(t *testing.T) []string {
 	t.Helper()
 	answer, body := i.do(t, http.MethodGet, keySetPath, nil, nil)
-	var set struct{ Keys []struct{ X string } }
+	var set struct {
+		Keys []struct {
+			X         string
+			TokenType string `json:"token_type"`
+		}
+	}
 	if answer.StatusCode != http.StatusOK || json.Unmarshal(body, &set) != nil {
 		t.Fatalf("the key set answered %d %s", answer.StatusCode, body)
 	}
 	var keys []string
 	for _, key := range set.Keys {
-		keys = append(keys, key.X)
+		keys = append(keys, key.X+" "+key.TokenType)
 	}
 	return keys
 }

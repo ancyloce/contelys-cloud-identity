@@ -92,11 +92,15 @@ func TestAnInstanceWithoutItsDatabaseIsNotReady(t *testing.T) {
 }
 
 // Without its two signing keys an instance cannot issue an internal token, so it reports not ready.
-// A file that holds no Ed25519 key counts as no key, and so does one key for both kinds, because each
-// kind has a key of its own (ADR 0052). Once both keys are in place, the instance is ready without a
-// restart (design section 12).
+// A file that holds no Ed25519 key counts as no key, and so does one key for both kinds, as a signing
+// key or as a published one, because each kind has keys of its own (ADR 0052). Once both keys are in
+// place, the instance is ready without a restart (design section 12).
 func TestAnInstanceWithoutItsSigningKeysIsNotReady(t *testing.T) {
 	in := newInputs(t, sharedPostgres.create(t))
+	const published = "keys/published-internal.pem"
+	in.write(t, published, fixture.PublicKey(t, fixture.SigningKey(t)))
+	in.keys.publishedInternal = []string{published}
+	in.writeConfig(t)
 	in.remove(t, internalSigningKey)
 	in.remove(t, workloadSigningKey)
 	instance := startIdentity(t, in)
@@ -112,6 +116,10 @@ func TestAnInstanceWithoutItsSigningKeysIsNotReady(t *testing.T) {
 	instance.becomesNotReady(t, "with one key for both kinds", "signing-keys")
 
 	in.write(t, internalSigningKey, fixture.SigningKey(t))
+	in.write(t, published, fixture.PublicKey(t, in.read(t, workloadSigningKey)))
+	instance.becomesNotReady(t, "with the workload key published as an internal key", "signing-keys")
+
+	in.write(t, published, fixture.PublicKey(t, fixture.SigningKey(t)))
 	instance.becomesReady(t, "with both keys")
 }
 
