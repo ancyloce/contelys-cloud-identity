@@ -3,7 +3,7 @@ module github.com/ancyloce/contelys-cloud-identity
 go 1.27.0
 
 require (
-	github.com/ancyloce/contelys-cloud-contracts v0.1.0
+	github.com/ancyloce/contelys-cloud-contracts v0.1.1
 	github.com/ancyloce/contelys-cloud-libs-service v0.1.1
 	github.com/coreos/go-oidc/v3 v3.21.0
 	github.com/getkin/kin-openapi v0.153.0

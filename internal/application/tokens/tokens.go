@@ -44,10 +44,12 @@ type Workload struct {
 	IssuedAt, Expiry time.Time
 }
 
-// PublicKey is a key that verifies tokens, named by its key ID.
+// PublicKey is a key that verifies tokens, named by its key ID, with the typ of the tokens that it
+// verifies, which the key set names for it so that a recipient accepts it for no other kind (ADR 0052).
 type PublicKey struct {
-	ID  string
-	Key ed25519.PublicKey
+	ID        string
+	Key       ed25519.PublicKey
+	TokenType string
 }
 
 // Signer signs tokens and publishes the keys that verify them.
