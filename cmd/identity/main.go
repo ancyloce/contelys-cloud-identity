@@ -170,10 +170,18 @@ func validate(s settings) error {
 	if slices.Contains(s.SigningKeys.Published.Internal, "") || slices.Contains(s.SigningKeys.Published.Workload, "") {
 		return errors.New("signing_keys.published names no empty path")
 	}
-	if s.Telemetry.CollectorURL != "" {
-		// TLS alone, as on every internal connection (ADR 0039).
-		if address, err := url.Parse(s.Telemetry.CollectorURL); err != nil || address.Host == "" || address.Scheme != "https" {
-			return errors.New("telemetry.collector_url is an https address")
+	// TLS alone, as on every internal connection (ADR 0039): the clients' secrets, the Admin API's
+	// token and the workload tokens travel over these.
+	for _, setting := range []struct{ name, value string }{
+		{"keycloak.internal_url", s.Keycloak.InternalURL},
+		{"edge.internal_url", s.Edge.InternalURL},
+		{"telemetry.collector_url", s.Telemetry.CollectorURL},
+	} {
+		if setting.value == "" {
+			continue
+		}
+		if address, err := url.Parse(setting.value); err != nil || address.Host == "" || address.Scheme != "https" {
+			return fmt.Errorf("%s is an https address", setting.name)
 		}
 	}
 	for _, deployable := range slices.Sorted(maps.Keys(s.SecretDigests)) {
@@ -557,6 +565,10 @@ func serve(ctx context.Context, args []string, out io.Writer) int {
 		Handler:           router,
 		TLSConfig:         tlsConfig,
 		ReadHeaderTimeout: headerTimeout,
+		ReadTimeout:       readTimeout,
+		WriteTimeout:      writeTimeout,
+		IdleTimeout:       idleTimeout,
+		MaxHeaderBytes:    maxHeaderBytes,
 		ErrorLog:          slog.NewLogLogger(logger.Handler(), slog.LevelWarn),
 	}
 	served := make(chan error, 1)
@@ -606,6 +618,19 @@ const keySetTimeout = 5 * time.Second
 const (
 	headerTimeout = 5 * time.Second
 	stopTimeout   = 10 * time.Second
+)
+
+// The listener's bounds on what a caller holds. readTimeout bounds a whole request, whose body is at
+// most 16 KiB. writeTimeout bounds a request and its answer, and is Edge's longest wait for an
+// answer, its read timeout of 30 s, so that Identity never cuts an answer that Edge still awaits; a
+// sign-in's callback takes at most two calls to Keycloak and a transaction. idleTimeout outlasts the
+// 60 s for which Edge keeps an idle connection to an upstream, so that Edge, not Identity, closes
+// it. maxHeaderBytes is the most that Edge accepts, four header lines of 16 KiB.
+const (
+	readTimeout    = 10 * time.Second
+	writeTimeout   = 30 * time.Second
+	idleTimeout    = 2 * time.Minute
+	maxHeaderBytes = 64 << 10
 )
 
 // riverComponent marks the log lines that River writes itself.
