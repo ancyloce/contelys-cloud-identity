@@ -37,6 +37,21 @@ type Accounts interface {
 // cannot help.
 var ErrRefused = errors.New("Keycloak refuses the address")
 
+// Outcome is what the creation of one registration request did, by which Identity counts the creations
+// (design section 12).
+type Outcome string
+
+// The outcomes of a creation: the link sent; no link, because the address's account is verified or
+// holds a password; or no account, because Keycloak refuses the address.
+const (
+	LinkSent     Outcome = "link_sent"
+	AccountInUse Outcome = "account_in_use"
+	Refused      Outcome = "refused"
+)
+
+// Outcomes lists the outcomes of a creation.
+var Outcomes = []Outcome{LinkSent, AccountInUse, Refused}
+
 // Account is a Keycloak account, as registration needs it.
 type Account struct {
 	ID       string
@@ -117,33 +132,45 @@ func (s Service) Register(ctx context.Context, address string) error {
 	})
 }
 
-// Create carries out one registration request, the work of Creation. It creates the account and has
-// Keycloak send the link. When an account with the address exists, which is also what a repeated
-// creation finds after its first answer was lost, it sends the link again only while the account is
-// unverified and holds no password, and otherwise sends nothing (design section 03).
-func (s Service) Create(ctx context.Context, job Creation) error {
+// Create carries out one registration request, the work of Creation, and returns its outcome. It
+// creates the account and has Keycloak send the link. When an account with the address exists, which
+// is also what a repeated creation finds after its first answer was lost, it sends the link again only
+// while the account is unverified and holds no password, and otherwise sends nothing (design section
+// 03). It returns ErrRefused when Keycloak refuses the address.
+func (s Service) Create(ctx context.Context, job Creation) (Outcome, error) {
 	id, created, err := s.Accounts.CreateAccount(ctx, job.Address)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if created {
-		return s.Accounts.SendLink(ctx, id)
+		return s.sendLink(ctx, id)
 	}
 	account, found, err := s.Accounts.FindAccount(ctx, job.Address)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if !found {
-		return fmt.Errorf("Keycloak answered that the account exists, and then found none")
+		return "", fmt.Errorf("Keycloak answered that the account exists, and then found none")
 	}
 	if account.Verified {
-		return nil
+		return AccountInUse, nil
 	}
 	password, err := s.Accounts.HasPassword(ctx, account.ID)
-	if err != nil || password {
-		return err
+	if err != nil {
+		return "", err
 	}
-	return s.Accounts.SendLink(ctx, account.ID)
+	if password {
+		return AccountInUse, nil
+	}
+	return s.sendLink(ctx, account.ID)
+}
+
+// sendLink has Keycloak send the link of the account that id names.
+func (s Service) sendLink(ctx context.Context, id string) (Outcome, error) {
+	if err := s.Accounts.SendLink(ctx, id); err != nil {
+		return "", err
+	}
+	return LinkSent, nil
 }
 
 // Expire removes the registration requests that the limit no longer counts, and deletes the accounts

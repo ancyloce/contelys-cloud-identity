@@ -36,6 +36,7 @@ const (
 	requestCount           = "http_server_request_duration_seconds_count"
 	requestBucket          = "http_server_request_duration_seconds_bucket"
 	signIns                = "identity_sign_ins_total"
+	registrations          = "identity_registrations_total"
 	sessions               = "identity_sessions"
 	oldestOperation        = "identity_operation_oldest_age_seconds"
 	missingAcknowledgement = "identity_operation_acknowledgements_missing"
@@ -78,6 +79,9 @@ func TestIdentityReportsItsSignals(t *testing.T) {
 		missingAcknowledgement + `{deployable="` + registeredSlug + `"}`:               0,
 		failedKeycloakCalls:                                                            0,
 		outboxLag:                                                                      0,
+		registrations + `{outcome="link_sent"}`:                                        0,
+		registrations + `{outcome="account_in_use"}`:                                   0,
+		registrations + `{outcome="refused"}`:                                          0,
 	})
 	if _, found := series(instance.scrape(t), oldestDueJob); !found {
 		t.Errorf("the instance does not report %s", oldestDueJob)

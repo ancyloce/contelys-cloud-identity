@@ -267,7 +267,7 @@ func operate(ctx context.Context, kind string, args []string, out io.Writer) int
 	// workers, because River accepts only the jobs of a kind that its workers know, and starts no queue,
 	// so that none of them runs in the command.
 	workers := river.NewWorkers()
-	jobs.Register(workers, jobs.UseCases{}, nil, nil)
+	jobs.Register(workers, jobs.UseCases{}, nil, nil, nil)
 	jobsClient, err := jobqueue.New(database.Pool(), jobqueue.Options{Workers: workers})
 	if err != nil {
 		fmt.Fprintln(out, name+":", err)
@@ -491,7 +491,7 @@ func serve(ctx context.Context, args []string, out io.Writer) int {
 		},
 		Issuer: authorizationServer.Issuer(), Now: time.Now,
 	}
-	jobs.Register(workers, jobs.UseCases{SignIn: signIn, Registration: registering, Revocation: steps}, logger, ownSignals.repeatedCommands)
+	jobs.Register(workers, jobs.UseCases{SignIn: signIn, Registration: registering, Revocation: steps}, logger, ownSignals.repeatedCommands, ownSignals.registered)
 	// The reading of Identity's own topic comes before River's jobs and the relay start: a job that
 	// raised a principal's revision first would make the reading skip that principal's events, and a
 	// relay that published first would move the positions past events not read yet (Identity ADR 0008).

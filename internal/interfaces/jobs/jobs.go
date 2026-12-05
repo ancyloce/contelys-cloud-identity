@@ -40,13 +40,17 @@ var KeycloakCommandKinds = []string{
 // Repeated counts commands to Keycloak that a job of kind repeated.
 type Repeated func(ctx context.Context, kind string, commands int)
 
+// Created counts a creation of a registration request that finished, with its outcome.
+type Created func(ctx context.Context, outcome registration.Outcome)
+
 // Register adds a worker for each of Identity's jobs to workers. Every worker logs a run that fails
 // with logger, inside the job's span, the operations' jobs log their acknowledgements and signals
-// with it, and repeated counts the commands that the jobs of KeycloakCommandKinds repeat.
-func Register(workers *river.Workers, useCases UseCases, logger *slog.Logger, repeated Repeated) {
+// with it, repeated counts the commands that the jobs of KeycloakCommandKinds repeat, and created
+// counts the creations of registration requests by their outcome.
+func Register(workers *river.Workers, useCases UseCases, logger *slog.Logger, repeated Repeated, created Created) {
 	add(workers, logger, &deleteLoginSession{signIn: useCases.SignIn, repeated: repeated})
 	add(workers, logger, &sessionExpiry{signIn: useCases.SignIn})
-	add(workers, logger, &createAccount{registration: useCases.Registration, repeated: repeated})
+	add(workers, logger, &createAccount{registration: useCases.Registration, repeated: repeated, created: created})
 	add(workers, logger, &registrationExpiry{registration: useCases.Registration})
 	add(workers, logger, &keycloakCommands{revocation: useCases.Revocation, logger: logger, repeated: repeated})
 	add(workers, logger, &installMinimum{revocation: useCases.Revocation, logger: logger})
@@ -118,21 +122,28 @@ type createAccount struct {
 	river.WorkerDefaults[registration.Creation]
 	registration registration.Service
 	repeated     Repeated
+	created      Created
 }
 
 func (w *createAccount) Timeout(*river.Job[registration.Creation]) time.Duration {
 	return commandTimeout
 }
 
-// Work creates the account of one request. An address that Keycloak refuses is cancelled, because
-// repeating it cannot help.
+// Work creates the account of one request and counts its outcome. An address that Keycloak refuses is
+// counted as refused and cancelled, because repeating it cannot help. A run that fails otherwise
+// counts nothing, and runs again.
 func (w *createAccount) Work(ctx context.Context, job *river.Job[registration.Creation]) error {
 	repeats(ctx, w.repeated, job)
-	err := w.registration.Create(ctx, job.Args)
+	outcome, err := w.registration.Create(ctx, job.Args)
 	if errors.Is(err, registration.ErrRefused) {
+		w.created(ctx, registration.Refused)
 		return river.JobCancel(err)
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	w.created(ctx, outcome)
+	return nil
 }
 
 type registrationExpiry struct {
