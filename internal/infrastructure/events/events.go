@@ -32,7 +32,7 @@ type message interface {
 // event of that kind. Outbox finds a message by its kind and decode by its name, so that what Identity
 // publishes and what it reads back are the same messages.
 var family = map[principals.EventKind]func(principals.Event) message{
-	principals.Registered: func(e principals.Event) message {
+	principals.PrincipalRegistered: func(e principals.Event) message {
 		return &gen.PrincipalRegistered{PrincipalId: e.Principal, AuthorityVersion: e.AuthorityVersion, Revision: e.Revision}
 	},
 	principals.SessionEnded: func(e principals.Event) message {

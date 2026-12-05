@@ -5,8 +5,8 @@ type EventKind int
 
 // The events of the principal family.
 const (
-	// Registered is the first sign-in that created the principal.
-	Registered EventKind = iota + 1
+	// PrincipalRegistered is the first sign-in that created the principal.
+	PrincipalRegistered EventKind = iota + 1
 	// SessionEnded is a session of the principal that ended, for any cause.
 	SessionEnded
 	// PrincipalDisabled is a disable that committed, or the disable with which an erasure starts.

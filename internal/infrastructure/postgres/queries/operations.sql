@@ -9,7 +9,7 @@ FOR UPDATE OF p;
 -- name: ErasureRecorded :one
 -- Whether an erasure of the principal is recorded, which refuses an enable and a second erasure
 -- (design section 07). The principal's lock keeps another operation from being recorded meanwhile.
-SELECT EXISTS (SELECT 1 FROM operation WHERE principal_id = @principal_id AND kind = 'erase');
+SELECT EXISTS (SELECT 1 FROM operation WHERE principal_id = @principal_id AND kind = @erase);
 
 -- name: SavePrincipal :exec
 -- The authority version only rises (design section 08).
@@ -25,11 +25,11 @@ RETURNING id, principal_id, login_session, signed_in_at, last_seen_at;
 
 -- name: InsertOperation :exec
 INSERT INTO operation (id, kind, principal_id, operator, reason, state, started_at)
-VALUES (@id, @kind, @principal_id, @operator, @reason, 'in_progress', @started_at);
+VALUES (@id, @kind, @principal_id, @operator, @reason, @in_progress, @started_at);
 
 -- name: InsertOperationStep :exec
 INSERT INTO operation_step (operation_id, kind, target, state)
-VALUES (@operation_id, @kind, @target, 'pending');
+VALUES (@operation_id, @kind, @target, @pending);
 
 -- name: InsertAudit :exec
 INSERT INTO audit (recorded_at, actor, action, principal_id, reason, operation_id)
@@ -58,25 +58,25 @@ WHERE p.id = @id;
 
 -- name: MarkStepDone :exec
 UPDATE operation_step
-SET state = 'done', done_at = @now, acknowledged = sqlc.narg('acknowledged')
-WHERE operation_id = @operation_id AND kind = @kind AND target = @target AND state = 'pending';
+SET state = @done, done_at = @now, acknowledged = sqlc.narg('acknowledged')
+WHERE operation_id = @operation_id AND kind = @kind AND target = @target AND state = @pending;
 
 -- name: PendingStepsOf :many
 -- The pending steps of one operation, its Keycloak step first.
 SELECT kind, target FROM operation_step
-WHERE operation_id = @operation_id AND state = 'pending'
+WHERE operation_id = @operation_id AND state = @pending
 ORDER BY kind, target;
 
 -- name: SucceedOperation :exec
-UPDATE operation SET state = 'succeeded', succeeded_at = @now
-WHERE id = @id AND state = 'in_progress';
+UPDATE operation SET state = @succeeded, succeeded_at = @now
+WHERE id = @id AND state = @in_progress;
 
 -- name: PendingSteps :many
 -- The pending steps of the operations in progress, the oldest operation first.
 SELECT o.id, o.kind, o.principal_id, o.started_at, s.kind AS step_kind, s.target
 FROM operation o
 JOIN operation_step s ON s.operation_id = o.id
-WHERE o.state = 'in_progress' AND s.state = 'pending'
+WHERE o.state = @in_progress AND s.state = @pending
 ORDER BY o.started_at, o.id, s.kind, s.target;
 
 -- name: LinkedPrincipals :many

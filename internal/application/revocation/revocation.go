@@ -26,9 +26,9 @@ var ErrUnknown = errors.New("no principal has that identifier")
 // read outside a transaction.
 type Store interface {
 	Atomically(ctx context.Context, work func(Tx) error) error
-	// Operation returns the operation that id names with its pending steps and whether it is still in
-	// progress, and false when there is none.
-	Operation(ctx context.Context, id string) (operation Progress, inProgress, found bool, err error)
+	// Operation returns the operation that id names with its pending steps, and false when no operation
+	// in progress has that id.
+	Operation(ctx context.Context, id string) (operation Progress, inProgress bool, err error)
 	// Principal returns the principal that id names and the subject of its link from issuer, its
 	// account at Keycloak, which is empty when it has none.
 	Principal(ctx context.Context, id, issuer string) (principal principals.Principal, account string, err error)
@@ -64,9 +64,10 @@ type Tx interface {
 	// LockOperation locks the operation that id names until the transaction ends and returns it, and
 	// false when it is not in progress.
 	LockOperation(ctx context.Context, id string) (operations.Operation, bool, error)
-	// Done marks the operation's step done, with the minimum that a registered domain service
-	// acknowledged.
-	Done(ctx context.Context, operation string, step operations.Step, acknowledged int64, now time.Time) error
+	// AccountDone marks the operation's Keycloak step done. Acknowledged marks done the minimum step of
+	// deployable, a registered domain service, with the minimum that it acknowledged.
+	AccountDone(ctx context.Context, operation string, now time.Time) error
+	Acknowledged(ctx context.Context, operation, deployable string, minimum int64, now time.Time) error
 	// Pending returns the operation's pending steps, its Keycloak step first.
 	Pending(ctx context.Context, operation string) ([]operations.Step, error)
 	// Succeed marks the operation succeeded.

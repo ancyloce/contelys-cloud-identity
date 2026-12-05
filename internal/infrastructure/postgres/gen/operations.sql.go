@@ -59,13 +59,18 @@ func (q *Queries) EndPrincipalSessions(ctx context.Context, arg EndPrincipalSess
 }
 
 const erasureRecorded = `-- name: ErasureRecorded :one
-SELECT EXISTS (SELECT 1 FROM operation WHERE principal_id = $1 AND kind = 'erase')
+SELECT EXISTS (SELECT 1 FROM operation WHERE principal_id = $1 AND kind = $2)
 `
+
+type ErasureRecordedParams struct {
+	PrincipalID string
+	Erase       string
+}
 
 // Whether an erasure of the principal is recorded, which refuses an enable and a second erasure
 // (design section 07). The principal's lock keeps another operation from being recorded meanwhile.
-func (q *Queries) ErasureRecorded(ctx context.Context, principalID string) (bool, error) {
-	row := q.db.QueryRow(ctx, erasureRecorded, principalID)
+func (q *Queries) ErasureRecorded(ctx context.Context, arg ErasureRecordedParams) (bool, error) {
+	row := q.db.QueryRow(ctx, erasureRecorded, arg.PrincipalID, arg.Erase)
 	var exists bool
 	err := row.Scan(&exists)
 	return exists, err
@@ -165,7 +170,7 @@ func (q *Queries) InsertAudit(ctx context.Context, arg InsertAuditParams) error 
 
 const insertOperation = `-- name: InsertOperation :exec
 INSERT INTO operation (id, kind, principal_id, operator, reason, state, started_at)
-VALUES ($1, $2, $3, $4, $5, 'in_progress', $6)
+VALUES ($1, $2, $3, $4, $5, $6, $7)
 `
 
 type InsertOperationParams struct {
@@ -174,6 +179,7 @@ type InsertOperationParams struct {
 	PrincipalID string
 	Operator    string
 	Reason      string
+	InProgress  string
 	StartedAt   pgtype.Timestamptz
 }
 
@@ -184,6 +190,7 @@ func (q *Queries) InsertOperation(ctx context.Context, arg InsertOperationParams
 		arg.PrincipalID,
 		arg.Operator,
 		arg.Reason,
+		arg.InProgress,
 		arg.StartedAt,
 	)
 	return err
@@ -191,17 +198,23 @@ func (q *Queries) InsertOperation(ctx context.Context, arg InsertOperationParams
 
 const insertOperationStep = `-- name: InsertOperationStep :exec
 INSERT INTO operation_step (operation_id, kind, target, state)
-VALUES ($1, $2, $3, 'pending')
+VALUES ($1, $2, $3, $4)
 `
 
 type InsertOperationStepParams struct {
 	OperationID string
 	Kind        string
 	Target      string
+	Pending     string
 }
 
 func (q *Queries) InsertOperationStep(ctx context.Context, arg InsertOperationStepParams) error {
-	_, err := q.db.Exec(ctx, insertOperationStep, arg.OperationID, arg.Kind, arg.Target)
+	_, err := q.db.Exec(ctx, insertOperationStep,
+		arg.OperationID,
+		arg.Kind,
+		arg.Target,
+		arg.Pending,
+	)
 	return err
 }
 
@@ -316,25 +329,29 @@ func (q *Queries) LockPrincipal(ctx context.Context, id string) (LockPrincipalRo
 
 const markStepDone = `-- name: MarkStepDone :exec
 UPDATE operation_step
-SET state = 'done', done_at = $1, acknowledged = $2
-WHERE operation_id = $3 AND kind = $4 AND target = $5 AND state = 'pending'
+SET state = $1, done_at = $2, acknowledged = $3
+WHERE operation_id = $4 AND kind = $5 AND target = $6 AND state = $7
 `
 
 type MarkStepDoneParams struct {
+	Done         string
 	Now          pgtype.Timestamptz
 	Acknowledged pgtype.Int8
 	OperationID  string
 	Kind         string
 	Target       string
+	Pending      string
 }
 
 func (q *Queries) MarkStepDone(ctx context.Context, arg MarkStepDoneParams) error {
 	_, err := q.db.Exec(ctx, markStepDone,
+		arg.Done,
 		arg.Now,
 		arg.Acknowledged,
 		arg.OperationID,
 		arg.Kind,
 		arg.Target,
+		arg.Pending,
 	)
 	return err
 }
@@ -343,9 +360,14 @@ const pendingSteps = `-- name: PendingSteps :many
 SELECT o.id, o.kind, o.principal_id, o.started_at, s.kind AS step_kind, s.target
 FROM operation o
 JOIN operation_step s ON s.operation_id = o.id
-WHERE o.state = 'in_progress' AND s.state = 'pending'
+WHERE o.state = $1 AND s.state = $2
 ORDER BY o.started_at, o.id, s.kind, s.target
 `
+
+type PendingStepsParams struct {
+	InProgress string
+	Pending    string
+}
 
 type PendingStepsRow struct {
 	ID          string
@@ -357,8 +379,8 @@ type PendingStepsRow struct {
 }
 
 // The pending steps of the operations in progress, the oldest operation first.
-func (q *Queries) PendingSteps(ctx context.Context) ([]PendingStepsRow, error) {
-	rows, err := q.db.Query(ctx, pendingSteps)
+func (q *Queries) PendingSteps(ctx context.Context, arg PendingStepsParams) ([]PendingStepsRow, error) {
+	rows, err := q.db.Query(ctx, pendingSteps, arg.InProgress, arg.Pending)
 	if err != nil {
 		return nil, err
 	}
@@ -386,9 +408,14 @@ func (q *Queries) PendingSteps(ctx context.Context) ([]PendingStepsRow, error) {
 
 const pendingStepsOf = `-- name: PendingStepsOf :many
 SELECT kind, target FROM operation_step
-WHERE operation_id = $1 AND state = 'pending'
+WHERE operation_id = $1 AND state = $2
 ORDER BY kind, target
 `
+
+type PendingStepsOfParams struct {
+	OperationID string
+	Pending     string
+}
 
 type PendingStepsOfRow struct {
 	Kind   string
@@ -396,8 +423,8 @@ type PendingStepsOfRow struct {
 }
 
 // The pending steps of one operation, its Keycloak step first.
-func (q *Queries) PendingStepsOf(ctx context.Context, operationID string) ([]PendingStepsOfRow, error) {
-	rows, err := q.db.Query(ctx, pendingStepsOf, operationID)
+func (q *Queries) PendingStepsOf(ctx context.Context, arg PendingStepsOfParams) ([]PendingStepsOfRow, error) {
+	rows, err := q.db.Query(ctx, pendingStepsOf, arg.OperationID, arg.Pending)
 	if err != nil {
 		return nil, err
 	}
@@ -458,16 +485,23 @@ func (q *Queries) SetRevision(ctx context.Context, arg SetRevisionParams) error 
 }
 
 const succeedOperation = `-- name: SucceedOperation :exec
-UPDATE operation SET state = 'succeeded', succeeded_at = $1
-WHERE id = $2 AND state = 'in_progress'
+UPDATE operation SET state = $1, succeeded_at = $2
+WHERE id = $3 AND state = $4
 `
 
 type SucceedOperationParams struct {
-	Now pgtype.Timestamptz
-	ID  string
+	Succeeded  string
+	Now        pgtype.Timestamptz
+	ID         string
+	InProgress string
 }
 
 func (q *Queries) SucceedOperation(ctx context.Context, arg SucceedOperationParams) error {
-	_, err := q.db.Exec(ctx, succeedOperation, arg.Now, arg.ID)
+	_, err := q.db.Exec(ctx, succeedOperation,
+		arg.Succeeded,
+		arg.Now,
+		arg.ID,
+		arg.InProgress,
+	)
 	return err
 }
