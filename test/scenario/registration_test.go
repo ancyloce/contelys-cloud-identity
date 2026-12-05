@@ -105,8 +105,9 @@ func TestTheSameAddressRegisteredTwiceGivesOneAccount(t *testing.T) {
 
 // I02 and the rule on 409: a request for an address whose account is verified, or whose unverified
 // account holds a password, sends nothing (story 6). A fourth request in one hour for one address
-// sends nothing either (story 7). Each scenario waits for the link of an address that gets one, so
-// that the jobs of the others have run.
+// sends nothing either (story 7). The scenario waits until Identity counts the creations of the
+// requests that it accepted, those that send nothing among them (design section 12), so that no link
+// can still arrive.
 func TestARegistrationSendsNothingForAnAccountInUseOrBeyondTheLimit(t *testing.T) {
 	k, instance := signInEnvironment(t)
 	verified, _ := k.person(t)
@@ -123,7 +124,10 @@ func TestARegistrationSendsNothingForAnAccountInUseOrBeyondTheLimit(t *testing.T
 		}
 	}
 	mailArrives(t, limited, 3)
-	time.Sleep(5 * time.Second)
+	instance.reports(t, "after the creations of the five requests within the limit", map[string]float64{
+		registrations + `{outcome="link_sent"}`:      3,
+		registrations + `{outcome="account_in_use"}`: 2,
+	})
 	for _, c := range []struct {
 		name, address string
 		want          int

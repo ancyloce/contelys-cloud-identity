@@ -3,6 +3,9 @@ package postgres
 import (
 	"context"
 	"time"
+
+	"github.com/ancyloce/contelys-cloud-identity/internal/domain/operations"
+	"github.com/ancyloce/contelys-cloud-identity/internal/infrastructure/postgres/gen"
 )
 
 // State is what Identity's signals report of the database (design section 12).
@@ -18,11 +21,13 @@ type State struct {
 
 // State reads the state that the signals report.
 func (d *Database) State(ctx context.Context) (State, error) {
-	row, err := d.queries.ReadState(ctx)
+	row, err := d.queries.ReadState(ctx, string(operations.InProgress))
 	if err != nil {
 		return State{}, err
 	}
-	missing, err := d.queries.CountMissingAcknowledgements(ctx)
+	missing, err := d.queries.CountMissingAcknowledgements(ctx, gen.CountMissingAcknowledgementsParams{
+		InProgress: string(operations.InProgress), Pending: string(operations.Pending), Minimum: string(operations.Minimum),
+	})
 	if err != nil {
 		return State{}, err
 	}

@@ -96,8 +96,8 @@ var errNoAccount = errors.New("the account of an active principal is gone from K
 // acknowledgement that completes the minimums runs the job again. A principal whose link to a subject
 // is lost has no account to change. It reports whether the operation succeeded with this step.
 func (s Steps) Commands(ctx context.Context, job KeycloakCommands) (bool, error) {
-	progress, inProgress, found, err := s.Store.Operation(ctx, job.Operation)
-	if err != nil || !found || !inProgress {
+	progress, inProgress, err := s.Store.Operation(ctx, job.Operation)
+	if err != nil || !inProgress {
 		return false, err
 	}
 	operation := progress.Operation
@@ -114,17 +114,20 @@ func (s Steps) Commands(ctx context.Context, job KeycloakCommands) (bool, error)
 	if !done {
 		return false, nil
 	}
-	return s.finish(ctx, operation.ID, operations.AccountStep, 0,
-		func(tx Tx, operation operations.Operation, pending []operations.Step) error {
-			principal, _, err := tx.Lock(ctx, operation.Principal)
-			if err != nil {
-				return err
-			}
-			if still, _ := operations.AccountTarget(operation.Kind, principal, pending); still != want {
-				return errNotConfirmed
-			}
-			return nil
-		})
+	return s.finish(ctx, operation.ID, func(tx Tx, operation operations.Operation, now time.Time) error {
+		pending, err := tx.Pending(ctx, operation.ID)
+		if err != nil {
+			return err
+		}
+		principal, _, err := tx.Lock(ctx, operation.Principal)
+		if err != nil {
+			return err
+		}
+		if still, _ := operations.AccountTarget(operation.Kind, principal, pending); still != want {
+			return errNotConfirmed
+		}
+		return tx.AccountDone(ctx, operation.ID, now)
+	})
 }
 
 // converge brings the account at Keycloak to want and reads it back, and returns nil once it matches.
@@ -206,8 +209,8 @@ func (s Steps) confirm(ctx context.Context, account string, want principals.Acco
 // version only rises and a minimum is never lowered, so a later operation on the principal can only
 // raise what is installed (ADR 0068). It reports whether the operation succeeded with this step.
 func (s Steps) Install(ctx context.Context, job Installation) (bool, error) {
-	progress, inProgress, found, err := s.Store.Operation(ctx, job.Operation)
-	if err != nil || !found || !inProgress {
+	progress, inProgress, err := s.Store.Operation(ctx, job.Operation)
+	if err != nil || !inProgress {
 		return false, err
 	}
 	principal, _, err := s.Store.Principal(ctx, progress.Operation.Principal, s.Issuer)
@@ -217,18 +220,18 @@ func (s Steps) Install(ctx context.Context, job Installation) (bool, error) {
 	if err := s.Minimums.Install(ctx, job.Deployable, principal.ID, principal.AuthorityVersion); err != nil {
 		return false, err
 	}
-	return s.finish(ctx, progress.Operation.ID, operations.Step{Kind: operations.Minimum, Target: job.Deployable}, principal.AuthorityVersion, nil)
+	return s.finish(ctx, progress.Operation.ID, func(tx Tx, operation operations.Operation, now time.Time) error {
+		return tx.Acknowledged(ctx, operation.ID, job.Deployable, principal.AuthorityVersion, now)
+	})
 }
 
-// finish marks the operation's step done in one transaction, with the minimum that a registered
-// domain service acknowledged, once holds, when it is given, still holds of the operation and its
-// pending steps. When the Keycloak step alone remains pending, it records that step's job again, which
-// an erasure waits for. When no step is pending any more, it marks the operation succeeded, and an
-// erasure removes the principal's name and address, sets it to erased and writes PrincipalErased
-// (design section 07). The operation's lock makes the steps that finish together complete it once. It
-// reports whether the operation succeeded.
-func (s Steps) finish(ctx context.Context, id string, step operations.Step, acknowledged int64,
-	holds func(Tx, operations.Operation, []operations.Step) error) (bool, error) {
+// finish marks one of the operation's steps done in one transaction: done records the step at now, once
+// what the step requires still holds of the operation, which finish has locked. When the Keycloak step
+// alone remains pending, it records that step's job again, which an erasure waits for. When no step is
+// pending any more, it marks the operation succeeded, and an erasure removes the principal's name and
+// address, sets it to erased and writes PrincipalErased (design section 07). The operation's lock makes
+// the steps that finish together complete it once. It reports whether the operation succeeded.
+func (s Steps) finish(ctx context.Context, id string, done func(Tx, operations.Operation, time.Time) error) (bool, error) {
 	succeeded := false
 	err := s.Store.Atomically(ctx, func(tx Tx) error {
 		succeeded = false
@@ -236,17 +239,8 @@ func (s Steps) finish(ctx context.Context, id string, step operations.Step, ackn
 		if err != nil || !inProgress {
 			return err
 		}
-		if holds != nil {
-			pending, err := tx.Pending(ctx, id)
-			if err != nil {
-				return err
-			}
-			if err := holds(tx, operation, pending); err != nil {
-				return err
-			}
-		}
 		now := s.Now()
-		if err := tx.Done(ctx, id, step, acknowledged, now); err != nil {
+		if err := done(tx, operation, now); err != nil {
 			return err
 		}
 		pending, err := tx.Pending(ctx, id)

@@ -24,6 +24,7 @@ import (
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
 
+	"github.com/ancyloce/contelys-cloud-identity/internal/application/registration"
 	"github.com/ancyloce/contelys-cloud-identity/internal/infrastructure/postgres"
 	"github.com/ancyloce/contelys-cloud-identity/internal/interfaces/httpapi"
 	"github.com/ancyloce/contelys-cloud-identity/internal/interfaces/jobs"
@@ -39,16 +40,17 @@ const instrumentation = "github.com/ancyloce/contelys-cloud-identity"
 type signals struct {
 	scrape         http.Handler
 	signIns        metric.Int64Counter
+	registrations  metric.Int64Counter
 	repeated       metric.Int64Counter
 	keycloakFailed metric.Int64Counter
 	meter          metric.Meter
 }
 
 // newSignals installs the process's meter provider, whose resource names the process as service, and
-// creates Identity's own signals. The only values of their labels are the outcomes of a sign-in and
-// the kinds of the jobs that send commands to Keycloak: no label carries an address, a name, a
-// principal's identifier, a cookie or a token. Each counter starts at 0 for every value of its label,
-// so that a rule that reads its rate has a series before the first event.
+// creates Identity's own signals. The only values of their labels are the outcomes of a sign-in and of
+// a registration's creation, and the kinds of the jobs that send commands to Keycloak: no label carries
+// an address, a name, a principal's identifier, a cookie or a token. Each counter starts at 0 for every
+// value of its label, so that a rule that reads its rate has a series before the first event.
 func newSignals(service string) (*signals, error) {
 	registry := prometheus.NewRegistry()
 	exporter, err := otelprometheus.New(otelprometheus.WithRegisterer(registry))
@@ -71,6 +73,10 @@ func newSignals(service string) (*signals, error) {
 		metric.WithDescription("The sign-ins that reached the callback, by their outcome.")); err != nil {
 		return nil, err
 	}
+	if s.registrations, err = s.meter.Int64Counter("identity.registrations", metric.WithUnit("{registration}"),
+		metric.WithDescription("The creations of registration requests that finished, by their outcome.")); err != nil {
+		return nil, err
+	}
 	if s.repeated, err = s.meter.Int64Counter("identity.keycloak.commands_repeated", metric.WithUnit("{command}"),
 		metric.WithDescription("The commands to Keycloak that Identity repeated: each run of a job after its first, and each account that the comparison brought back to Identity's state.")); err != nil {
 		return nil, err
@@ -82,6 +88,9 @@ func newSignals(service string) (*signals, error) {
 	for _, outcome := range httpapi.SignInOutcomes {
 		s.signIns.Add(context.Background(), 0, metric.WithAttributes(attribute.String("outcome", outcome)))
 	}
+	for _, outcome := range registration.Outcomes {
+		s.registrations.Add(context.Background(), 0, metric.WithAttributes(attribute.String("outcome", string(outcome))))
+	}
 	for _, kind := range jobs.KeycloakCommandKinds {
 		s.repeated.Add(context.Background(), 0, metric.WithAttributes(attribute.String(jobs.KindKey, kind)))
 	}
@@ -92,6 +101,11 @@ func newSignals(service string) (*signals, error) {
 // signedIn counts one sign-in with its outcome.
 func (s *signals) signedIn(ctx context.Context, outcome string) {
 	s.signIns.Add(ctx, 1, metric.WithAttributes(attribute.String("outcome", outcome)))
+}
+
+// registered counts one creation of a registration request with its outcome.
+func (s *signals) registered(ctx context.Context, outcome registration.Outcome) {
+	s.registrations.Add(ctx, 1, metric.WithAttributes(attribute.String("outcome", string(outcome))))
 }
 
 // repeatedCommands counts commands to Keycloak that a job of kind repeated.

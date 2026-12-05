@@ -49,6 +49,15 @@ var AccountStep = Step{Kind: Keycloak, Target: "account"}
 // operation in progress beyond its threshold does (design section 07).
 func (s Step) String() string { return string(s.Kind) + ":" + s.Target }
 
+// StepState is how far a step is: pending until it is done, and then done.
+type StepState string
+
+// The states of a step.
+const (
+	Pending StepState = "pending"
+	Done    StepState = "done"
+)
+
 // State is how far an operation is: in progress until every step is done, and then succeeded.
 type State string
 

@@ -185,7 +185,7 @@ func (s Service) Complete(ctx context.Context, callback Callback) (Completed, er
 		}
 		if created {
 			if err := tx.Publish(ctx, principals.Event{
-				Kind: principals.Registered, Principal: principal.ID,
+				Kind: principals.PrincipalRegistered, Principal: principal.ID,
 				AuthorityVersion: principal.AuthorityVersion, Revision: principal.Revision,
 			}); err != nil {
 				return err

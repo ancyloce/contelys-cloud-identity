@@ -13,9 +13,15 @@ const countMissingAcknowledgements = `-- name: CountMissingAcknowledgements :man
 SELECT s.target, count(*) AS missing
 FROM operation_step s
 JOIN operation o ON o.id = s.operation_id
-WHERE o.state = 'in_progress' AND s.state = 'pending' AND s.kind = 'minimum'
+WHERE o.state = $1 AND s.state = $2 AND s.kind = $3
 GROUP BY s.target
 `
+
+type CountMissingAcknowledgementsParams struct {
+	InProgress string
+	Pending    string
+	Minimum    string
+}
 
 type CountMissingAcknowledgementsRow struct {
 	Target  string
@@ -24,8 +30,8 @@ type CountMissingAcknowledgementsRow struct {
 
 // The steps of operations in progress that still wait for the acknowledgement of a registered domain
 // service, counted for each service by its slug (design section 12).
-func (q *Queries) CountMissingAcknowledgements(ctx context.Context) ([]CountMissingAcknowledgementsRow, error) {
-	rows, err := q.db.Query(ctx, countMissingAcknowledgements)
+func (q *Queries) CountMissingAcknowledgements(ctx context.Context, arg CountMissingAcknowledgementsParams) ([]CountMissingAcknowledgementsRow, error) {
+	rows, err := q.db.Query(ctx, countMissingAcknowledgements, arg.InProgress, arg.Pending, arg.Minimum)
 	if err != nil {
 		return nil, err
 	}
@@ -47,7 +53,7 @@ func (q *Queries) CountMissingAcknowledgements(ctx context.Context) ([]CountMiss
 const readState = `-- name: ReadState :one
 SELECT
     (SELECT count(*) FROM session WHERE ended_at IS NULL) AS sessions,
-    COALESCE((SELECT EXTRACT(EPOCH FROM now() - min(started_at)) FROM operation WHERE state = 'in_progress'), 0)::float8 AS oldest_operation_seconds
+    COALESCE((SELECT EXTRACT(EPOCH FROM now() - min(started_at)) FROM operation WHERE state = $1::text), 0)::float8 AS oldest_operation_seconds
 `
 
 type ReadStateRow struct {
@@ -58,8 +64,8 @@ type ReadStateRow struct {
 // What Identity's signals report of the database (design section 12): the sessions that have not
 // ended, and the age in seconds of the oldest operation in progress, or 0 without one. Both reads use
 // the partial indexes on the sessions that have not ended and on operations in progress.
-func (q *Queries) ReadState(ctx context.Context) (ReadStateRow, error) {
-	row := q.db.QueryRow(ctx, readState)
+func (q *Queries) ReadState(ctx context.Context, inProgress string) (ReadStateRow, error) {
+	row := q.db.QueryRow(ctx, readState, inProgress)
 	var i ReadStateRow
 	err := row.Scan(&i.Sessions, &i.OldestOperationSeconds)
 	return i, err

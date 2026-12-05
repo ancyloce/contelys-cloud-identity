@@ -52,7 +52,7 @@ func (t revocationTx) Lock(ctx context.Context, id string) (principals.Principal
 
 // Erasing reports whether an erasure of principal is recorded.
 func (t revocationTx) Erasing(ctx context.Context, principal string) (bool, error) {
-	return t.queries.ErasureRecorded(ctx, principal)
+	return t.queries.ErasureRecorded(ctx, gen.ErasureRecordedParams{PrincipalID: principal, Erase: string(operations.Erase)})
 }
 
 // Save writes the principal's state, authority version, name and address; an empty name or address is
@@ -93,12 +93,13 @@ func (t revocationTx) Record(ctx context.Context, operation operations.Operation
 	if err := t.queries.InsertOperation(ctx, gen.InsertOperationParams{
 		ID: operation.ID, Kind: string(operation.Kind), PrincipalID: operation.Principal,
 		Operator: operation.Operator, Reason: operation.Reason, StartedAt: timestamp(operation.StartedAt),
+		InProgress: string(operations.InProgress),
 	}); err != nil {
 		return err
 	}
 	for _, step := range operation.Steps {
 		if err := t.queries.InsertOperationStep(ctx, gen.InsertOperationStepParams{
-			OperationID: operation.ID, Kind: string(step.Kind), Target: step.Target,
+			OperationID: operation.ID, Kind: string(step.Kind), Target: step.Target, Pending: string(operations.Pending),
 		}); err != nil {
 			return err
 		}
@@ -126,20 +127,21 @@ var unique = river.UniqueOpts{ByArgs: true, ByState: []rivertype.JobState{
 // optional is s, or no value when it is empty.
 func optional(s string) pgtype.Text { return pgtype.Text{String: s, Valid: s != ""} }
 
-// Operation returns the operation that id names with its pending steps, and whether it is in progress.
-func (r Revocation) Operation(ctx context.Context, id string) (revocation.Progress, bool, bool, error) {
+// Operation returns the operation that id names with its pending steps, and false when no operation in
+// progress has that id.
+func (r Revocation) Operation(ctx context.Context, id string) (revocation.Progress, bool, error) {
 	row, err := r.db.queries.FindOperation(ctx, id)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return revocation.Progress{}, false, false, nil
+		return revocation.Progress{}, false, nil
 	}
-	if err != nil {
-		return revocation.Progress{}, false, false, err
+	if err != nil || operations.State(row.State) != operations.InProgress {
+		return revocation.Progress{}, false, err
 	}
 	pending, err := pendingSteps(ctx, r.db.queries, id)
 	if err != nil {
-		return revocation.Progress{}, false, false, err
+		return revocation.Progress{}, false, err
 	}
-	return revocation.Progress{Operation: operation(gen.LockOperationRow(row)), Pending: pending}, operations.State(row.State) == operations.InProgress, true, nil
+	return revocation.Progress{Operation: operation(gen.LockOperationRow(row)), Pending: pending}, true, nil
 }
 
 // Principal returns the principal that id names and its account at Keycloak, the subject of its link
@@ -154,7 +156,9 @@ func (r Revocation) Principal(ctx context.Context, id, issuer string) (principal
 
 // InProgress returns the operations in progress with their pending steps, the oldest first.
 func (r Revocation) InProgress(ctx context.Context) ([]revocation.Progress, error) {
-	rows, err := r.db.queries.PendingSteps(ctx)
+	rows, err := r.db.queries.PendingSteps(ctx, gen.PendingStepsParams{
+		InProgress: string(operations.InProgress), Pending: string(operations.Pending),
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -196,11 +200,22 @@ func (t revocationTx) LockOperation(ctx context.Context, id string) (operations.
 	return operation(row), operations.State(row.State) == operations.InProgress, nil
 }
 
-// Done marks the operation's step done, with the acknowledged minimum of a minimum step.
-func (t revocationTx) Done(ctx context.Context, operation string, step operations.Step, acknowledged int64, now time.Time) error {
+// AccountDone marks the operation's Keycloak step done, which acknowledges no minimum.
+func (t revocationTx) AccountDone(ctx context.Context, operation string, now time.Time) error {
+	return t.markDone(ctx, operation, operations.AccountStep, pgtype.Int8{}, now)
+}
+
+// Acknowledged marks the minimum step of deployable done, with the minimum that it acknowledged.
+func (t revocationTx) Acknowledged(ctx context.Context, operation, deployable string, minimum int64, now time.Time) error {
+	step := operations.Step{Kind: operations.Minimum, Target: deployable}
+	return t.markDone(ctx, operation, step, pgtype.Int8{Int64: minimum, Valid: true}, now)
+}
+
+// markDone marks the operation's step done at now, unless it is done already, with acknowledged.
+func (t revocationTx) markDone(ctx context.Context, operation string, step operations.Step, acknowledged pgtype.Int8, now time.Time) error {
 	return t.queries.MarkStepDone(ctx, gen.MarkStepDoneParams{
-		OperationID: operation, Kind: string(step.Kind), Target: step.Target,
-		Acknowledged: pgtype.Int8{Int64: acknowledged, Valid: step.Kind == operations.Minimum}, Now: timestamp(now),
+		OperationID: operation, Kind: string(step.Kind), Target: step.Target, Acknowledged: acknowledged, Now: timestamp(now),
+		Done: string(operations.Done), Pending: string(operations.Pending),
 	})
 }
 
@@ -211,7 +226,7 @@ func (t revocationTx) Pending(ctx context.Context, operation string) ([]operatio
 
 // pendingSteps reads the operation's pending steps, its Keycloak step first.
 func pendingSteps(ctx context.Context, queries *gen.Queries, operation string) ([]operations.Step, error) {
-	rows, err := queries.PendingStepsOf(ctx, operation)
+	rows, err := queries.PendingStepsOf(ctx, gen.PendingStepsOfParams{OperationID: operation, Pending: string(operations.Pending)})
 	if err != nil {
 		return nil, err
 	}
@@ -224,7 +239,9 @@ func pendingSteps(ctx context.Context, queries *gen.Queries, operation string) (
 
 // Succeed marks the operation succeeded.
 func (t revocationTx) Succeed(ctx context.Context, operation string, now time.Time) error {
-	return t.queries.SucceedOperation(ctx, gen.SucceedOperationParams{ID: operation, Now: timestamp(now)})
+	return t.queries.SucceedOperation(ctx, gen.SucceedOperationParams{
+		ID: operation, Now: timestamp(now), Succeeded: string(operations.Succeeded), InProgress: string(operations.InProgress),
+	})
 }
 
 // operation maps an operation's row.
