@@ -43,9 +43,20 @@ import (
 	"github.com/ancyloce/contelys-cloud-identity/test/fixture"
 )
 
+// image is the image under test: the one that the image target built, or the tag of it that
+// SCENARIO_IMAGE_TAG names. A run that tests a build of its own tags the build and sets the
+// variable, so that a parallel run's build under the same name does not replace it.
+var image = tagged("contelys/identity", os.Getenv("SCENARIO_IMAGE_TAG"))
+
+// tagged is repository with tag, or repository alone when tag is empty.
+func tagged(repository, tag string) string {
+	if tag == "" {
+		return repository
+	}
+	return repository + ":" + tag
+}
+
 const (
-	// image is the image that the image target built.
-	image = "contelys/identity"
 	// postgresImage is the PostgreSQL of the tests, the shared service library's pin.
 	postgresImage = "postgres:18-alpine@sha256:0115267ab5a509022df9319c77be365cef335adb71556c75f60f5360ee247e71"
 	// keycloakImage is the test baseline of design section 09, pinned by its index digest.

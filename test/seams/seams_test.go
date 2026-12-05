@@ -97,6 +97,11 @@ func TestTestToolsStayOutOfTheBinary(t *testing.T) {
 
 func TestScenariosStartOnlyTheRecordedImages(t *testing.T) {
 	references := imageReferences(t)
+	// A run may tag the own image, so the check follows its starts through tagged, or a start of
+	// another repository would pass unseen.
+	if !slices.ContainsFunc(references, func(r reference) bool { return r.image == ownImage }) {
+		t.Errorf("the check found no start of the image %s", ownImage)
+	}
 	if len(references) == 0 {
 		t.Error("the check found no image that a test starts")
 	}
@@ -264,7 +269,7 @@ func imageReferences(t *testing.T) []reference {
 				value := spec.(*ast.ValueSpec)
 				for i, name := range value.Names {
 					if i < len(value.Values) {
-						if text, ok := stringLiteral(value.Values[i]); ok {
+						if text, ok := imageLiteral(value.Values[i]); ok {
 							values[path.Dir(file)+" "+name.Name] = text
 							values[f.Name.Name+"."+name.Name] = text
 						}
@@ -323,6 +328,18 @@ func resolve(expression ast.Expr, dir string, values map[string]string) (string,
 		}
 	}
 	return "", false
+}
+
+// imageLiteral is the string that expression writes, or, for a call of the scenarios' tagged, the
+// repository that its first argument writes: the tag that a run may set leaves the repository as
+// written.
+func imageLiteral(expression ast.Expr) (string, bool) {
+	if call, ok := expression.(*ast.CallExpr); ok {
+		if name, ok := call.Fun.(*ast.Ident); ok && name.Name == "tagged" && len(call.Args) == 2 {
+			return stringLiteral(call.Args[0])
+		}
+	}
+	return stringLiteral(expression)
 }
 
 func stringLiteral(expression ast.Expr) (string, bool) {
